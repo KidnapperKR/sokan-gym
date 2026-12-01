@@ -1,0 +1,877 @@
+"use strict";
+
+const program = globalThis.GYM_PROGRAM;
+const storageKey = "sokan.gym.web.v1";
+const schema = "sokan.gym.v2";
+const appRev = "0.2.0";
+const restSeconds = program.rest_seconds || 90;
+const app = document.querySelector("#app");
+const sheet = document.querySelector("#sheet");
+const errorBox = document.querySelector("#error");
+const notice = document.querySelector("#notice");
+const week = document.querySelector("#week");
+const shortcut = "shortcuts://run-shortcut?name=" + encodeURIComponent("SOKAN 운동 저장");
+const seoulDate = new Intl.DateTimeFormat("en-CA", {timeZone: "Asia/Seoul", year: "numeric", month: "2-digit", day: "2-digit"});
+const seoulTime = new Intl.DateTimeFormat("en-GB", {timeZone: "Asia/Seoul", hour: "2-digit", minute: "2-digit", hourCycle: "h23"});
+let state = {draft: null, outbox: {}, recent: {}};
+let readable = true;
+let storedRaw;
+let restingDraft = false;
+let activeDraftOnDay;
+let undoTimer;
+let seenDate;
+let restView = null;
+let audio = null;
+
+function showError(message) {
+  errorBox.textContent = message;
+  errorBox.hidden = !message;
+}
+
+try {
+  storedRaw = localStorage.getItem(storageKey);
+  if (storedRaw) {
+    const loaded = JSON.parse(storedRaw);
+    if (!loaded.recent || !loaded.outbox || !Object.hasOwn(loaded, "draft")) throw new Error("invalid state");
+    state = loaded;
+  }
+} catch {
+  readable = false;
+  showError("기기 기록을 읽을 수 없습니다. 저장소 권한이나 용량을 확인하고 다시 여세요.");
+}
+
+function commit(next) {
+  if (!readable) return false;
+  try {
+    if (localStorage.getItem(storageKey) !== storedRaw) {
+      storageChanged();
+      return false;
+    }
+    const serialized = JSON.stringify(next);
+    localStorage.setItem(storageKey, serialized);
+    storedRaw = serialized;
+    state = next;
+    showError("");
+    return true;
+  } catch {
+    showError("기기에 저장하지 못했습니다. 공간이나 권한을 확인하고 다시 시도하세요.");
+    const output = sheet.open && sheet.querySelector("output");
+    if (output) output.textContent = errorBox.textContent;
+    return false;
+  }
+}
+
+function node(tag, text, props = {}) {
+  const el = Object.assign(document.createElement(tag), props);
+  if (text !== null) el.textContent = text;
+  return el;
+}
+
+function button(label, action, className = "", title = "") {
+  const el = node("button", label, {type: "button", className, title});
+  el.addEventListener("click", action);
+  return el;
+}
+
+function card(title, className = "") {
+  const el = node("section", null, {className: "card" + (className ? " " + className : "")});
+  if (title) el.append(node("h2", title));
+  app.append(el);
+  return el;
+}
+
+function actions(parent, ...buttons) {
+  const el = node("div", null, {className: "actions"});
+  el.append(...buttons);
+  parent.append(el);
+}
+
+function field(label, control) {
+  const el = node("label", label, {className: "field"});
+  el.append(control);
+  return el;
+}
+
+function offset(date) {
+  const minutes = -date.getTimezoneOffset();
+  const abs = Math.abs(minutes);
+  const pad = n => String(n).padStart(2, "0");
+  return (minutes < 0 ? "-" : "+") + pad(Math.floor(abs / 60)) + ":" + pad(abs % 60);
+}
+
+function stamp(date = new Date()) {
+  const local = new Date(+date - date.getTimezoneOffset() * 60000).toISOString().slice(0, -1);
+  return local + offset(date);
+}
+
+function dayString(date = new Date()) {
+  const parts = Object.fromEntries(seoulDate.formatToParts(date).map(({type, value}) => [type, value]));
+  return [parts.year, parts.month, parts.day].join("-");
+}
+
+function dayShift(day, amount) {
+  const date = new Date(day + "T12:00:00Z");
+  date.setUTCDate(date.getUTCDate() + amount);
+  return date.toISOString().slice(0, 10);
+}
+
+// A failed set with at least one rep is real training; a 0-rep attempt is not.
+function performed(set) {
+  return set.state === "done" || (set.state === "failed" && set.done?.reps > 0);
+}
+
+function strengthDone(record) {
+  return record.kind === "strength" && (record.status === "completion_only" ||
+    record.blocks.some(block => block.sets?.some(performed)));
+}
+
+function todayCard(day) {
+  const weekday = new Date(day + "T12:00:00Z").getUTCDay() || 7;
+  const monday = dayShift(day, 1 - weekday);
+  const records = Object.values(state.recent).filter(r => r.status !== "void" && r.date >= monday && r.date <= day);
+  const done = records.filter(strengthDone);
+  const used = new Set(done.map(r => r.routine));
+  const routine = program.routines.find(r => !used.has(r.id)) || program.routines[done.length % program.routines.length];
+  let makeup = null;
+  let rest = false;
+  if (weekday === program.makeup.on) {
+    const target = dayShift(day, program.makeup.from - weekday);
+    if (program.days.includes(program.makeup.from) && done.length < program.weekly_target &&
+      !done.some(r => r.date === target) && !records.some(r => r.makeup_for === target)) makeup = target;
+    rest = !makeup;
+  }
+  return {routine, makeup, rest, planned: program.days.includes(weekday), count: done.length};
+}
+
+function routineLabel(id) {
+  return program.routines.find(routine => routine.id === id)?.label || id;
+}
+
+// ---- targets: plan value → last value on this device → value entered earlier in this session ----
+
+function lowerReps(reps) {
+  return typeof reps === "string" ? Number(reps.split("-")[0]) : reps;
+}
+
+function makeBlock(options, selected) {
+  const ex = program.exercises[selected];
+  const planned = {kg: ex.kg ?? null, reps: ex.target_reps ?? lowerReps(ex.reps)};
+  if (typeof ex.reps === "string") planned.range = ex.reps;
+  return {
+    exercise: selected, label: ex.label, options, bodyweight: Boolean(ex.bodyweight),
+    sets: Array.from({length: ex.sets}, (_, index) => ({n: index + 1, planned: {...planned}, state: "skipped", done: null}))
+  };
+}
+
+function history(id, excluded) {
+  return Object.values(state.recent)
+    .filter(r => r.session_id !== excluded && r.status !== "void")
+    .sort((a, b) => Date.parse(b.started_at) - Date.parse(a.started_at))
+    .map(r => r.blocks.find(b => b.exercise === id)?.sets?.map(s => s.done))
+    .find(values => values?.some(Boolean)) || [];
+}
+
+function loadOf(value, bodyweight) {
+  if (!value) return null;
+  const kg = bodyweight ? value.added_kg : value.kg;
+  return kg ?? null;
+}
+
+function targetFor(block, j, sessionId) {
+  const base = block.sets[j].planned;
+  const target = {kg: null, reps: lowerReps(base.reps), source: null};
+  const range = base.range || (typeof base.reps === "string" ? base.reps : null);
+  if (range) target.range = range;
+  for (let k = j - 1; k >= 0; k--) {
+    const kg = loadOf(block.sets[k].done, block.bodyweight);
+    if (kg !== null) return {...target, kg, source: "session"};
+  }
+  const past = history(block.exercise, sessionId);
+  const kg = loadOf(past[j], block.bodyweight) ?? loadOf(past.filter(Boolean).at(-1), block.bodyweight);
+  if (kg !== null) return {...target, kg, source: "history"};
+  const planned = block.bodyweight ? base.added_kg ?? null : base.kg;
+  if (planned !== null && planned !== undefined) return {...target, kg: planned, source: "program"};
+  return target;
+}
+
+function plannedFrom(target, bodyweight) {
+  const planned = {kg: bodyweight ? null : target.kg, reps: target.reps};
+  if (bodyweight && target.kg !== null) planned.added_kg = target.kg;
+  if (target.range) planned.range = target.range;
+  if (target.source && target.kg !== null) planned.kg_source = target.source;
+  return planned;
+}
+
+function weightText(kg, bodyweight) {
+  return bodyweight ? (kg == null ? "체중" : "체중 +" + kg + "kg") : (kg == null ? "중량 미입력" : kg + "kg");
+}
+
+function setText(value, bodyweight) {
+  return weightText(bodyweight ? value.added_kg : value.kg, bodyweight) + " × " + String(value.reps).replace("-", "–");
+}
+
+function needsInput(block, target) {
+  return !block.bodyweight && target.kg === null;
+}
+
+const sourceText = {program: "계획 제안", history: "지난번 값", session: "앞 세트 값"};
+
+// ---- rest timer: absolute end time, so background and reload resume correctly ----
+
+function clock(ms) {
+  const total = Math.max(0, Math.ceil(ms / 1000));
+  return Math.floor(total / 60) + ":" + String(total % 60).padStart(2, "0");
+}
+
+function restPhase(rest = state.draft?.rest) {
+  if (!rest) return "idle";
+  return Date.now() < rest.ends ? "running" : "over";
+}
+
+function unlockAudio() {
+  try {
+    const Context = window.AudioContext || window.webkitAudioContext;
+    if (!audio && Context) audio = new Context();
+    if (audio?.state === "suspended") audio.resume();
+  } catch {
+    audio = null;
+  }
+}
+
+function chime() {
+  navigator.vibrate?.([200, 100, 200]);
+  try {
+    if (!audio) return;
+    const tone = audio.createOscillator();
+    const gain = audio.createGain();
+    tone.frequency.value = 880;
+    gain.gain.setValueAtTime(0.2, audio.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.001, audio.currentTime + 0.6);
+    tone.connect(gain).connect(audio.destination);
+    tone.start();
+    tone.stop(audio.currentTime + 0.6);
+  } catch {
+    // Sound is a convenience; the on-screen state is authoritative.
+  }
+}
+
+function setRest(seconds) {
+  unlockAudio();
+  if (editDraft(draft => { draft.rest = seconds ? {ends: Date.now() + seconds * 1000, seconds} : null; }, false)) {
+    paintRest();
+  }
+}
+
+function renderRest() {
+  const section = card(null, "rest");
+  section.setAttribute("aria-label", "휴식 타이머");
+  restView = {section, phase: null, time: null, status: null, ended: null};
+  paintRest();
+}
+
+function paintRest() {
+  if (!restView || !state.draft) return;
+  const rest = state.draft.rest;
+  const phase = restPhase(rest);
+  const now = Date.now();
+  if (phase !== restView.phase) {
+    if (restView.phase === "running" && phase === "over" && !document.hidden && now - rest.ends < 3000 &&
+      restView.ended !== rest.ends) {
+      restView.ended = rest.ends;
+      chime();
+    }
+    restView.phase = phase;
+    const {section} = restView;
+    restView.time = node("p", "", {className: "rest-time", role: "timer"});
+    restView.status = node("p", "", {className: "muted rest-status"});
+    section.replaceChildren(restView.time, restView.status);
+    const full = "다시 " + clock(restSeconds * 1000);
+    if (phase === "idle") actions(section, button("휴식 " + clock(restSeconds * 1000) + " 시작", () => setRest(restSeconds), "primary"));
+    else if (phase === "running") actions(section, button("정지", () => setRest(0)), button(full, () => setRest(restSeconds), "primary"));
+    else actions(section, button(full, () => setRest(restSeconds), "primary"), button("닫기", () => setRest(0)));
+    section.dataset.phase = phase;
+  }
+  if (phase === "idle") {
+    restView.time.textContent = "휴식 " + clock(restSeconds * 1000);
+    restView.status.textContent = "세트를 체크하거나 실패를 기록하면 자동으로 시작합니다.";
+  } else if (phase === "running") {
+    restView.time.textContent = clock(rest.ends - now);
+    restView.status.textContent = "휴식 중 · 잠금 화면 알림은 없습니다. 앱으로 돌아오면 남은 시간을 다시 계산합니다.";
+  } else {
+    restView.time.textContent = "휴식 끝";
+    restView.status.textContent = clock(now - rest.ends) + " 지남 · 다음 세트를 시작하세요.";
+  }
+}
+
+// ---- session ----
+
+function start(kind) {
+  const date = new Date();
+  const day = dayString(date);
+  const current = todayCard(day);
+  if (state.draft || current.rest || (kind === "run" && current.makeup)) return render();
+  // Re-evaluate at the actual start in case the page crossed midnight.
+  const isRun = kind === "run";
+  const record = {
+    schema, session_id: crypto.randomUUID(), rev: 1,
+    status: kind === "check" ? "completion_only" : "completed",
+    kind: isRun ? "run" : "strength", date: day, started_at: stamp(date),
+    routine: isRun ? null : current.routine.id, program_rev: program.rev,
+    makeup_for: isRun ? null : current.makeup, note: "",
+    blocks: kind === "strength" ? current.routine.blocks.map(options => makeBlock(options, options[0])) : [],
+    device: {app: "sokan-gym-web", app_rev: appRev, tz: offset(date)}
+  };
+  const draft = {record, rest: null, run: {enabled: isRun, minutes: isRun ? program.run_minutes.standalone : program.run_minutes.attached[0], km: "", pace: ""}};
+  if (!commit({...state, draft})) return;
+  restingDraft = false;
+  activeDraftOnDay = day;
+  render();
+  if (kind === "check") finishSheet();
+}
+
+function editDraft(change, repaint = true) {
+  const draft = structuredClone(state.draft);
+  change(draft);
+  if (!commit({...state, draft})) return false;
+  if (repaint) render();
+  return true;
+}
+
+function clearUndo() {
+  clearTimeout(undoTimer);
+  notice.hidden = true;
+  notice.replaceChildren();
+}
+
+function flash(message) {
+  clearUndo();
+  notice.textContent = message;
+  notice.hidden = false;
+  undoTimer = setTimeout(clearUndo, 5000);
+}
+
+// result: null clears the set; otherwise {state: "done"|"failed", done, target}.
+function setResult(blockIndex, setIndex, result) {
+  const previous = state.draft.record.blocks[blockIndex].sets[setIndex];
+  const previousRest = state.draft.rest ?? null;
+  if (result) unlockAudio();
+  if (!editDraft(draft => {
+    const block = draft.record.blocks[blockIndex];
+    const item = block.sets[setIndex];
+    if (!result) {
+      item.state = "skipped";
+      item.done = null;
+      return;
+    }
+    item.state = result.state;
+    item.done = result.done;
+    item.planned = plannedFrom(result.target, block.bodyweight);
+    draft.rest = {ends: Date.now() + restSeconds * 1000, seconds: restSeconds};
+  })) return false;
+  flash(!result ? "체크 해제" : result.state === "failed" ?
+    (result.done.reps === 0 ? "0회 실패로 저장 · 휴식 시작" : "목표 미달 " + result.done.reps + "회로 저장 · 휴식 시작") :
+    "세트 저장 · 휴식 시작");
+  notice.append(button("되돌리기", () => {
+    if (editDraft(draft => {
+      draft.record.blocks[blockIndex].sets[setIndex] = previous;
+      draft.rest = previousRest;
+    })) clearUndo();
+  }));
+  return true;
+}
+
+function openSheet(title) {
+  sheet.replaceChildren(node("h2", title, {id: "sheet-title"}));
+  if (!sheet.open) sheet.showModal();
+}
+
+function numberInput(value, step, max) {
+  return node("input", null, {type: "number", min: "0", max: String(max), step, value: value ?? "", inputMode: step === "1" ? "numeric" : "decimal"});
+}
+
+function stepper(label, input, seed = 0) {
+  const step = direction => {
+    if (input.value === "") input.value = seed;
+    if (direction > 0) input.stepUp();
+    else if (input.valueAsNumber > 0) input.stepDown();
+  };
+  input.setAttribute("aria-label", label);
+  const group = node("div", null, {className: "steppers"});
+  group.append(button("−", () => step(-1), "", label + " 줄이기"), input,
+    button("+", () => step(1), "", label + " 늘리기"));
+  const wrap = node("div", label, {className: "field"});
+  wrap.append(group);
+  return wrap;
+}
+
+function setEditor(i, j, mode = "done") {
+  const block = state.draft.record.blocks[i];
+  const item = block.sets[j];
+  const target = targetFor(block, j, state.draft.record.session_id);
+  const failing = mode === "fail";
+  const current = item.done && (failing ? item.state === "failed" : item.state === "done") ? item.done : null;
+  const kgSeed = item.done ? loadOf(item.done, block.bodyweight) : target.kg;
+  const kg = numberInput(kgSeed, "any", 1000000);
+  // Fractional loads can be typed. The +/- controls move by 0.5 kg (bodyweight additions by 1.25).
+  kg.step = block.bodyweight ? "1.25" : "0.5";
+  const reps = numberInput(current ? current.reps : failing ? "" : target.reps, "1", 10000);
+  openSheet(block.label + " · " + item.n + "세트" + (failing ? " 실패 기록" : ""));
+  const goal = "목표 " + weightText(target.kg, block.bodyweight) + " × " + target.reps + "회" +
+    (target.range ? " (범위 " + target.range.replace("-", "–") + ")" : "");
+  sheet.append(node("p", goal, {className: "muted"}));
+  if (needsInput(block, target) && !failing) {
+    sheet.append(node("p", "첫 입력 필요 · 여기 넣은 중량을 다음 세트와 다음 운동에 다시 씁니다.", {className: "hint"}));
+  }
+  const output = node("output", null);
+  sheet.append(stepper(block.bodyweight ? "추가 중량 kg (선택)" : "실제 중량 kg (미입력 가능)", kg, target.kg ?? 0),
+    stepper(failing ? "실제로 한 반복 수" : "실제 반복 수", reps, failing ? Math.max(target.reps - 1, 0) : target.reps));
+  if (failing) {
+    sheet.append(node("p", "목표보다 적게 한 반복 수를 넣습니다. 한 번도 못 들었으면 0회.", {className: "muted"}));
+    actions(sheet, button("0회 (시도 실패)", () => { reps.value = "0"; }));
+  }
+  sheet.append(output);
+  actions(sheet, button(failing ? "실패 기록" : "기록", () => {
+    const kgValue = kg.value === "" && !kg.validity.badInput ? null : kg.valueAsNumber;
+    const count = reps.valueAsNumber;
+    if (!reps.checkValidity() || reps.value === "" || !Number.isInteger(count) || count < 0 || (kgValue !== null &&
+      (!Number.isFinite(kgValue) || kgValue < 0 || kgValue > 1000000))) {
+      output.textContent = "중량은 0 이상, 반복 수는 0 이상의 정수로 입력하세요.";
+      return;
+    }
+    if (failing && count >= target.reps) {
+      output.textContent = "목표 " + target.reps + "회 이상 했다면 체크(완료)로 기록하세요.";
+      return;
+    }
+    const done = {kg: block.bodyweight ? null : kgValue, reps: count};
+    if (block.bodyweight && kgValue !== null) done.added_kg = kgValue;
+    const result = {state: failing || count === 0 ? "failed" : "done", done, target};
+    if (setResult(i, j, result)) sheet.close();
+  }, "primary"), button("닫기", () => sheet.close()));
+}
+
+function renderBlock(block, i) {
+  const section = card(block.label);
+  const options = block.options.filter(id => id === block.exercise || program.exercises[id]);
+  if (options.length > 1) {
+    const select = node("select", null);
+    for (const id of options) select.append(node("option", program.exercises[id]?.label || block.label, {value: id, selected: id === block.exercise}));
+    select.addEventListener("change", () => {
+      if (block.sets.some(set => set.done) && !confirm("종목을 바꾸면 이 종목의 체크가 초기화됩니다.")) {
+        select.value = block.exercise;
+        return;
+      }
+      clearUndo();
+      if (!editDraft(draft => {
+        draft.record.blocks[i] = makeBlock(block.options, select.value);
+      })) select.value = block.exercise;
+    });
+    section.append(field("종목 바꾸기", select));
+  }
+  const sessionId = state.draft.record.session_id;
+  block.sets.forEach((item, j) => {
+    const target = item.state === "skipped" ? targetFor(block, j, sessionId) :
+      {kg: block.bodyweight ? item.planned.added_kg ?? null : item.planned.kg, reps: lowerReps(item.planned.reps),
+        range: item.planned.range, source: item.planned.kg_source};
+    const row = node("div", null, {className: "set"});
+    row.dataset.state = item.state;
+    const goal = needsInput(block, target) ? target.reps + "회 (중량은 첫 입력)" : weightText(target.kg, block.bodyweight) + " × " + target.reps;
+    let main;
+    let hint;
+    if (item.state === "done") {
+      main = item.n + "세트 · " + setText(item.done, block.bodyweight);
+      hint = "목표 " + goal;
+    } else if (item.state === "failed") {
+      main = item.n + "세트 · " + (item.done.reps === 0 ? "0회 실패 · " : "실패 · ") + setText(item.done, block.bodyweight);
+      hint = "목표 " + goal;
+    } else if (needsInput(block, target)) {
+      main = item.n + "세트 · 첫 입력 필요 × " + target.reps;
+      hint = "중량을 넣으면 다음부터 체크 한 번" + (target.range ? " · 범위 " + target.range.replace("-", "–") : "");
+    } else {
+      main = item.n + "세트 · " + goal;
+      hint = (target.source ? sourceText[target.source] : "맨몸") + (target.range ? " · 범위 " + target.range.replace("-", "–") : "");
+    }
+    const details = button(main, () => setEditor(i, j, item.state === "failed" ? "fail" : "done"));
+    details.append(node("small", hint));
+    const recorded = item.state !== "skipped";
+    const check = button(item.state === "done" ? "✓" : recorded ? "↺" : "○", () => {
+      if (recorded) setResult(i, j, null);
+      else if (needsInput(block, target)) setEditor(i, j, "done");
+      else {
+        const done = {kg: block.bodyweight ? null : target.kg, reps: target.reps};
+        if (block.bodyweight && target.kg !== null) done.added_kg = target.kg;
+        setResult(i, j, {state: "done", done, target});
+      }
+    }, "check");
+    check.setAttribute("aria-label", block.label + " " + item.n + "세트 " + (recorded ? "해제" : "체크"));
+    check.setAttribute("aria-pressed", String(item.state === "done"));
+    const fail = button("실패", () => setEditor(i, j, "fail"), "fail");
+    fail.setAttribute("aria-label", block.label + " " + item.n + "세트 실패");
+    row.append(details, check, fail);
+    section.append(row);
+  });
+}
+
+// Pace is typed as m:ss (or m.ss on the numeric keypad) per km.
+function parsePace(text) {
+  const value = String(text ?? "").trim();
+  if (!value) return null;
+  const match = /^(\d{1,2})[:.](\d{2})$/.exec(value);
+  if (!match || Number(match[2]) > 59) return NaN;
+  const seconds = Number(match[1]) * 60 + Number(match[2]);
+  return seconds >= 120 && seconds <= 1200 ? seconds : NaN;
+}
+
+function paceText(seconds) {
+  return seconds ? Math.floor(seconds / 60) + ":" + String(seconds % 60).padStart(2, "0") : "";
+}
+
+function renderRun(draft) {
+  const section = card("러닝");
+  const standalone = draft.record.kind === "run";
+  if (!standalone) {
+    const toggle = node("input", null, {type: "checkbox", checked: draft.run.enabled});
+    toggle.addEventListener("change", () => {
+      clearUndo();
+      if (!editDraft(copy => { copy.run.enabled = toggle.checked; })) toggle.checked = draft.run.enabled;
+    });
+    section.append(field("러닝 붙이기", toggle));
+  }
+  if (!draft.run.enabled) return;
+  const minutes = node("select", null);
+  const choices = standalone ? [program.run_minutes.standalone] : program.run_minutes.attached;
+  for (const n of new Set([...choices, draft.run.minutes])) {
+    minutes.append(node("option", n + "분", {value: String(n), selected: n === draft.run.minutes}));
+  }
+  minutes.addEventListener("change", () => {
+    clearUndo();
+    if (!editDraft(copy => { copy.run.minutes = Number(minutes.value); })) minutes.value = String(draft.run.minutes);
+  });
+  const distance = numberInput(draft.run.km, "any", 1000000);
+  distance.addEventListener("input", () => {
+    clearUndo();
+    const value = distance.value;
+    editDraft(copy => { copy.run.km = value; }, false);
+  });
+  const pace = node("input", null, {type: "text", value: draft.run.pace ?? "", placeholder: "5:30", inputMode: "decimal",
+    autocomplete: "off", maxLength: 5});
+  const paceHint = node("small", "", {className: "muted"});
+  const checkPace = () => {
+    paceHint.textContent = Number.isNaN(parsePace(pace.value)) ? "5:30처럼 분:초로 입력하세요 (2:00~20:00/km)" : "";
+  };
+  pace.addEventListener("input", () => {
+    clearUndo();
+    const value = pace.value;
+    editDraft(copy => { copy.run.pace = value; }, false);
+    checkPace();
+  });
+  checkPace();
+  const paceField = field("페이스 분:초/km (선택)", pace);
+  paceField.append(paceHint);
+  section.append(field("시간", minutes), field("거리 km (선택)", distance), paceField);
+}
+
+function entryId(record) {
+  return record.session_id + "-r" + record.rev;
+}
+
+function fileName(record) {
+  return record.date + "T" + seoulTime.format(new Date(record.started_at)).replace(":", "") + "_" + entryId(record) + ".json";
+}
+
+function queueRecord(record) {
+  const entry = {record, filename: fileName(record), json: JSON.stringify(record)};
+  const outbox = {...state.outbox, [entryId(record)]: entry};
+  const recent = {...state.recent, [record.session_id]: record};
+  if (!commit({draft: null, outbox, recent})) return null;
+  clearUndo();
+  restingDraft = false;
+  sheet.close();
+  render();
+  return entry;
+}
+
+function handoff(entry, mode) {
+  const envelope = entry.filename + "\n" + entry.json;
+  if (mode === "download") {
+    const url = URL.createObjectURL(new Blob([entry.json], {type: "application/json"}));
+    const link = node("a", null, {href: url, download: entry.filename});
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 30000);
+    flash("파일 앱에서 저장을 확인하세요.");
+  } else if (mode === "copy") {
+    navigator.clipboard?.writeText(envelope).then(
+      () => flash("복사했습니다. ‘클립보드로 단축어 열기’를 누르세요."),
+      () => flash("복사에 실패했습니다. JSON 파일 저장을 이용하세요.")
+    );
+    if (!navigator.clipboard) flash("이 브라우저에서 복사할 수 없습니다. JSON 파일 저장을 이용하세요.");
+  } else {
+    location.href = shortcut + (mode === "clipboard" ? "&input=clipboard" : "&input=text&text=" + encodeURIComponent(envelope));
+  }
+}
+
+function runSummary(run) {
+  const km = run.km === "" || run.km == null ? null : Number(run.km);
+  const pace = parsePace(run.pace);
+  return "러닝 " + run.minutes + "분" + (km ? " · " + km + "km" : "") + (pace ? " · " + paceText(pace) + "/km" : "");
+}
+
+function finishSheet() {
+  const {record, run} = state.draft;
+  const sets = record.blocks.flatMap(block => block.sets);
+  const count = test => sets.filter(test).length;
+  clearUndo();
+  openSheet("운동 끝내기");
+  const failed = count(set => set.state === "failed");
+  const zero = count(set => set.state === "failed" && set.done.reps === 0);
+  const summary = record.kind === "run" ? runSummary(run) : record.status === "completion_only" ?
+    "근력운동 완료만 기록" : "완료 " + count(set => set.state === "done") + "세트 · 실패 " + failed + "세트" +
+    (failed ? " (목표 미달 " + (failed - zero) + " · 0회 " + zero + ")" : "") + " · 미체크 " +
+    count(set => set.state === "skipped") + "세트는 미수행으로 저장";
+  const note = node("textarea", null, {value: record.note, rows: 3, maxLength: 2000});
+  note.addEventListener("input", () => {
+    const value = note.value;
+    editDraft(draft => { draft.record.note = value; }, false);
+  });
+  sheet.append(node("p", summary));
+  if (record.kind === "strength" && run.enabled) sheet.append(node("p", runSummary(run), {className: "muted"}));
+  sheet.append(field("메모 (선택)", note));
+  const output = node("output", null);
+  sheet.append(output);
+  function save(mode) {
+    if (!state.draft) return;
+    const km = run.km === "" ? null : Number(run.km);
+    if (run.enabled && km !== null && (!Number.isFinite(km) || km <= 0 || km > 1000000)) {
+      output.textContent = "러닝 거리는 비우거나 0보다 큰 숫자를 입력하세요.";
+      return;
+    }
+    const pace = run.enabled ? parsePace(run.pace) : null;
+    if (Number.isNaN(pace)) {
+      output.textContent = "페이스는 비우거나 5:30처럼 분:초로 입력하세요 (2:00~20:00/km).";
+      return;
+    }
+    const blocks = record.blocks.map(block => ({
+      exercise: block.exercise, label: block.label,
+      sets: block.sets.map((set, j) => ({
+        n: set.n, state: set.state, done: set.done,
+        planned: set.state === "skipped" ? plannedFrom(targetFor(block, j, record.session_id), block.bodyweight) : set.planned
+      }))
+    }));
+    if (run.enabled) {
+      const item = {exercise: "run", label: "러닝", kind: "run", minutes: run.minutes, km, state: "done"};
+      if (pace !== null) item.pace_s_per_km = pace;
+      blocks.push(item);
+    }
+    const earliest = Date.parse(record.submitted_at || record.ended_at || record.started_at);
+    const time = stamp(new Date(Math.max(Date.now(), earliest)));
+    const entry = queueRecord({...record, schema, note: note.value, blocks, ended_at: record.ended_at || time, submitted_at: time});
+    if (entry) handoff(entry, mode);
+  }
+  actions(sheet, button("저장 및 단축어 열기", () => save("text"), "primary"),
+    button("JSON 파일 저장", () => save("download")), button("돌아가기", () => sheet.close()));
+}
+
+function safeDiscard() {
+  if (confirm("이 초안을 폐기할까요?") && commit({...state, draft: null})) {
+    clearUndo();
+    render();
+  }
+}
+
+function editRecent(record) {
+  if (state.draft) return;
+  const routine = program.routines.find(r => r.id === record.routine);
+  const blocks = record.blocks.filter(block => block.kind !== "run").map(block => {
+    const options = routine?.blocks.find(ids => ids.includes(block.exercise));
+    return {...block, options: options || [block.exercise],
+      bodyweight: Boolean(program.exercises[block.exercise]?.bodyweight)};
+  });
+  const run = record.blocks.find(block => block.kind === "run");
+  const draft = {
+    record: {...record, blocks, rev: record.rev + 1},
+    rest: null,
+    run: {enabled: Boolean(run), minutes: run?.minutes || program.run_minutes.attached[0], km: String(run?.km ?? ""),
+      pace: paceText(run?.pace_s_per_km)}
+  };
+  if (commit({...state, draft})) {
+    restingDraft = false;
+    activeDraftOnDay = dayString();
+    render();
+  }
+}
+
+function voidRecent(record) {
+  if (state.draft || !confirm("이 운동을 취소하는 새 버전을 저장할까요?")) return;
+  openSheet("운동 취소");
+  sheet.append(node("p", "취소 버전도 파일로 저장해야 Mac에 반영됩니다."), node("output", null));
+  const cancelRecord = mode => {
+    const submitted_at = stamp(new Date(Math.max(Date.now(), Date.parse(record.submitted_at))));
+    const entry = queueRecord({...record, rev: record.rev + 1, status: "void", submitted_at});
+    if (entry) handoff(entry, mode);
+  };
+  actions(sheet, button("취소 저장 및 단축어 열기", () => cancelRecord("text"), "primary"),
+    button("취소 JSON 파일 저장", () => cancelRecord("download")), button("돌아가기", () => sheet.close()));
+}
+
+function recordLabel(record) {
+  if (record.kind !== "run") return routineLabel(record.routine);
+  const run = record.blocks.find(block => block.kind === "run");
+  return run ? runSummary({minutes: run.minutes, km: run.km, pace: paceText(run.pace_s_per_km)}) : "러닝";
+}
+
+function renderHistory() {
+  const pending = Object.values(state.outbox).reverse();
+  const recent = Object.values(state.recent).sort((a, b) => Date.parse(b.submitted_at) - Date.parse(a.submitted_at));
+  if (!pending.length && !recent.length) return;
+  const section = card(null);
+  if (pending.length) {
+    const box = node("details", null, {open: true});
+    box.append(node("summary", "전송 확인 대기 " + pending.length + "건"));
+    for (const entry of pending) {
+      const line = node("div", null, {className: "entry"});
+      line.append(node("p", entry.filename));
+      actions(line, button("단축어 다시 열기", () => handoff(entry, "text")),
+        button("입력 복사", () => handoff(entry, "copy")), button("클립보드로 단축어 열기", () => handoff(entry, "clipboard")),
+        button("JSON 다시 받기", () => handoff(entry, "download")),
+        button("파일 저장 확인", () => {
+          if (!confirm("단축어 성공 알림 또는 파일 앱에서 파일을 확인했나요?")) return;
+          const outbox = {...state.outbox};
+          delete outbox[entryId(entry.record)];
+          if (commit({...state, outbox})) render();
+        }));
+      box.append(line);
+    }
+    section.append(box);
+  }
+  const list = node("details", null);
+  list.append(node("summary", "최근 기록"));
+  for (const record of recent.slice(0, 30)) {
+    const line = node("div", null, {className: "entry"});
+    const status = record.status === "void" ? "취소됨" : record.status === "completion_only" ? "완료만" : "세션 종료";
+    const sent = state.outbox[entryId(record)] ? "전송 확인 대기" : "파일 저장됨";
+    line.append(node("p", [record.date, recordLabel(record), status, sent, "r" + record.rev].join(" · ")));
+    if (record.status !== "void" && !state.draft) {
+      actions(line, button("수정", () => editRecent(record)), button("취소", () => voidRecent(record), "danger"));
+    }
+    list.append(line);
+  }
+  section.append(list);
+}
+
+function routinePreview(routine) {
+  const list = node("ul", null, {className: "preview"});
+  for (const options of routine.blocks) {
+    const block = makeBlock(options, options[0]);
+    const target = targetFor(block, 0, null);
+    const load = needsInput(block, target) ? "첫 입력 필요" : weightText(target.kg, block.bodyweight);
+    list.append(node("li", block.label + " " + block.sets.length + "×" + target.reps + " · " + load));
+  }
+  return list;
+}
+
+function programWeek(day) {
+  if (!program.start || !program.end || day < program.start || day > program.end) return "";
+  const days = Math.round((Date.parse(day) - Date.parse(program.start)) / 86400000);
+  return program.weeks + "주 프로그램 " + (Math.floor(days / 7) + 1) + "주차";
+}
+
+function render() {
+  app.replaceChildren();
+  restView = null;
+  if (!readable) return;
+  seenDate = dayString();
+  const day = todayCard(seenDate);
+  week.textContent = "이번 주 근력 " + day.count + "/" + program.weekly_target;
+  const draft = state.draft;
+  if (draft) {
+    const {record} = draft;
+    const title = record.kind === "run" ? "러닝" : routineLabel(record.routine);
+    const startTime = seoulTime.format(new Date(record.started_at));
+    if (restingDraft || (record.date !== seenDate && activeDraftOnDay !== seenDate)) {
+      const section = card("이어서 (" + startTime + " 시작)");
+      section.append(node("p", record.date + " · " + title));
+      actions(section, button("이어서", () => {
+        restingDraft = false;
+        activeDraftOnDay = seenDate;
+        render();
+      }, "primary"), button("끝내기", finishSheet), button("초안 폐기", safeDiscard, "danger"));
+      renderHistory();
+      return;
+    }
+    const section = card(title);
+    section.append(node("p", record.date + " · " + startTime + " 시작", {className: "muted time"}));
+    if (record.status === "completion_only") section.append(node("p", "근력운동 완료만 기록"));
+    if (record.kind === "strength" && record.status !== "completion_only") renderRest();
+    record.blocks.forEach(renderBlock);
+    renderRun(draft);
+    const bottom = card(null);
+    actions(bottom, button("끝내기", finishSheet, "primary"), button("나중에 이어서", () => {
+      restingDraft = true;
+      clearUndo();
+      render();
+    }), button("초안 폐기", safeDiscard, "danger"));
+    return;
+  }
+  const title = day.rest ? "휴식일" : day.makeup ? "금요일 보충 · " + day.routine.label :
+    day.planned ? "오늘의 루틴 · " + day.routine.label : "다음 루틴 · " + day.routine.label;
+  const section = card(title);
+  const phase = programWeek(seenDate);
+  if (phase) section.append(node("p", phase, {className: "muted"}));
+  if (!day.rest) {
+    section.append(routinePreview(day.routine));
+    section.append(button(day.routine.label + " 시작", () => start("strength"), "primary full"));
+    const options = [button("근력운동 완료만 체크", () => start("check"))];
+    if (!day.makeup) options.push(button("러닝만 " + program.run_minutes.standalone + "분", () => start("run")));
+    actions(section, ...options);
+  }
+  renderHistory();
+}
+
+function storageChanged() {
+  readable = false;
+  clearUndo();
+  if (sheet.open) sheet.close();
+  render();
+  showError("다른 화면에서 기록이 바뀌었습니다. 이 화면을 다시 열어 최신 기록을 불러오세요.");
+}
+
+window.addEventListener("storage", event => {
+  if (event.key === storageKey || event.key === null) storageChanged();
+});
+let registration = null;
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) return;
+  registration?.update().catch(() => {});
+  if (!sheet.open && dayString() !== seenDate) render();
+  else paintRest();
+});
+setInterval(paintRest, 250);
+
+function offerUpdate(worker) {
+  if (document.querySelector("#update")) return;
+  const bar = node("div", null, {id: "update", role: "status"});
+  bar.append(node("span", "새 버전이 준비됐습니다. 기록은 기기에 저장돼 있습니다."), button("적용", () => {
+    updating = true;
+    worker.postMessage("skipWaiting");
+  }, "primary"));
+  document.body.append(bar);
+}
+
+let updating = false;
+if ("serviceWorker" in navigator) {
+  navigator.serviceWorker.addEventListener("controllerchange", () => {
+    if (updating) location.reload();
+  });
+  navigator.serviceWorker.register("./sw.js").then(reg => {
+    registration = reg;
+    if (reg.waiting && navigator.serviceWorker.controller) offerUpdate(reg.waiting);
+    reg.addEventListener("updatefound", () => {
+      const worker = reg.installing;
+      worker?.addEventListener("statechange", () => {
+        if (worker.state === "installed" && navigator.serviceWorker.controller) offerUpdate(worker);
+      });
+    });
+  }).catch(() => flash("오프라인 준비에 실패했습니다. 연결 상태를 확인하세요."));
+}
+render();

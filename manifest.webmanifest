@@ -1,0 +1,11 @@
+{
+  "name": "SOKAN 운동 기록",
+  "short_name": "운동 기록",
+  "id": "./",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#edf1ec",
+  "theme_color": "#172820",
+  "icons": [{"src": "./icon.png", "sizes": "192x192", "type": "image/png", "purpose": "any"}]
+}
