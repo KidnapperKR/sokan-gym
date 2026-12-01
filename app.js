@@ -759,6 +759,24 @@ function renderHistory() {
   section.append(list);
 }
 
+// Device check (V2/V3): ?probe sends an ~8 KB probe-*.json the Mac importer reports but never records.
+function renderProbe() {
+  if (!/[?&]probe\b/.test(location.search || "")) return;
+  const section = card("연동 시험");
+  section.append(node("p", "운동 기록이 아닌 시험 파일(probe-…json, 약 8KB)을 단축어로 보냅니다. Mac은 도착만 확인하고 원장에는 넣지 않습니다.", {className: "muted"}));
+  const send = mode => {
+    const sent = new Date();
+    const label = seoulTime.format(sent).replace(":", "") + String(sent.getSeconds()).padStart(2, "0");
+    const body = {probe: true, mode, sent_at: stamp(sent), pad: "0123456789abcdef".repeat(500)};
+    const entry = {filename: "probe-" + mode + "-" + dayString(sent) + "T" + label + ".json", json: JSON.stringify(body)};
+    if (mode === "clipboard") {
+      navigator.clipboard?.writeText(entry.filename + "\n" + entry.json).then(() => handoff(entry, "clipboard"),
+        () => flash("복사에 실패했습니다."));
+    } else handoff(entry, "text");
+  };
+  actions(section, button("시험 보내기 (텍스트)", () => send("text"), "primary"), button("시험 보내기 (클립보드)", () => send("clipboard")));
+}
+
 function routinePreview(routine) {
   const list = node("ul", null, {className: "preview"});
   for (const options of routine.blocks) {
@@ -825,6 +843,7 @@ function render() {
     if (!day.makeup) options.push(button("러닝만 " + program.run_minutes.standalone + "분", () => start("run")));
     actions(section, ...options);
   }
+  renderProbe();
   renderHistory();
 }
 
