@@ -10,7 +10,7 @@ const sheet = document.querySelector("#sheet");
 const errorBox = document.querySelector("#error");
 const notice = document.querySelector("#notice");
 const week = document.querySelector("#week");
-const shortcut = "shortcuts://run-shortcut?name=" + encodeURIComponent("SOKAN 운동 저장");
+const shortcut = "shortcuts://run-shortcut?name=" + encodeURIComponent("SOKAN-gym-save");
 const seoulDate = new Intl.DateTimeFormat("en-CA", {timeZone: "Asia/Seoul", year: "numeric", month: "2-digit", day: "2-digit"});
 const seoulTime = new Intl.DateTimeFormat("en-GB", {timeZone: "Asia/Seoul", hour: "2-digit", minute: "2-digit", hourCycle: "h23"});
 let state = {draft: null, outbox: {}, recent: {}};
