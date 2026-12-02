@@ -284,7 +284,7 @@ function loadOf(value, bodyweight) {
 }
 
 const whyText = {
-  start: "김계란 시작 무게",
+  start: "시작 무게",
   same: "지난번과 같게",
   up_kg: "지난번 모두 성공 → 무게 올림",
   up_reps: "지난번 모두 성공 → 횟수 올림",
