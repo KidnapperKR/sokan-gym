@@ -2,9 +2,9 @@
 
 const program = globalThis.GYM_PROGRAM;
 const storageKey = "sokan.gym.web.v1";
-const planKey = "sokan.gym.plan.v1";
+const coachKey = "sokan.gym.coach.v1";
 const schema = "sokan.gym.v2";
-const appRev = "0.4.0";
+const appRev = "0.5.0";
 const restSeconds = program.rest_seconds || 90;
 const app = document.querySelector("#app");
 const sheet = document.querySelector("#sheet");
@@ -25,7 +25,7 @@ let undoTimer;
 let seenDate;
 let restView = null;
 let audio = null;
-let personal = null;
+let coach = null;
 
 function showError(message) {
   errorBox.textContent = message;
@@ -181,72 +181,44 @@ function prettyDay(day) {
   return (date.getUTCMonth() + 1) + "월 " + date.getUTCDate() + "일(" + "일월화수목금토"[date.getUTCDay()] + ")";
 }
 
-// ---- personal loads: the public build carries none; a #plan= link (never sent to the server) or a pasted
-// copy of it stores them on this device. ----
+// ---- 김계란's prescriptions: plan.json from the Mac (fetched fresh, kept for offline) or the copy built in ----
 
-function readPlan() {
+function validPlan(plan) {
+  return Boolean(plan && plan.v === 2 && plan.rx && typeof plan.rx === "object" && !Number.isNaN(Date.parse(plan.generated_at)));
+}
+
+function newerPlan(a, b) {
+  if (!validPlan(a)) return validPlan(b) ? b : null;
+  if (!validPlan(b)) return a;
+  return Date.parse(b.generated_at) > Date.parse(a.generated_at) ? b : a;
+}
+
+function loadCoach() {
+  let stored = null;
   try {
-    const plan = JSON.parse(localStorage.getItem(planKey) || "null");
-    return plan && typeof plan.kg === "object" ? plan : null;
+    stored = JSON.parse(localStorage.getItem(coachKey) || "null");
   } catch {
-    return null;
+    stored = null;
   }
+  coach = newerPlan(globalThis.GYM_PLAN || null, stored);
 }
 
-function decodePlan(text) {
-  const match = /plan=([A-Za-z0-9_-]+)/.exec(String(text || "").trim()) || /^([A-Za-z0-9_-]{20,})$/.exec(String(text || "").trim());
-  if (!match) throw new Error("링크를 찾지 못했어요. 슬랙에 온 중량표 링크 전체를 복사해 주세요.");
-  const b64 = match[1].replace(/-/g, "+").replace(/_/g, "/");
-  let plan;
-  try {
-    plan = JSON.parse(atob(b64 + "===".slice((b64.length + 3) % 4)));
-  } catch {
-    throw new Error("링크가 잘렸거나 잘못됐어요. 링크 전체를 다시 복사해 주세요.");
-  }
-  if (plan?.v !== 1 || typeof plan.r !== "string" || !plan.kg || typeof plan.kg !== "object") {
-    throw new Error("중량표 링크가 아니에요.");
-  }
-  const kg = {};
-  for (const [id, value] of Object.entries(plan.kg)) {
-    if (program.exercises[id] && typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 1000) kg[id] = value;
-  }
-  return {v: 1, r: plan.r, kg};
-}
-
-function savePlan(text) {
-  const plan = decodePlan(text);
-  localStorage.setItem(planKey, JSON.stringify({...plan, loaded_at: stamp()}));
-  personal = readPlan();
-  return plan;
-}
-
-function planReady() {
-  return !program.loads_rev || personalBuild() || personal?.r === program.loads_rev;
-}
-
-function personalBuild() {
-  return Object.values(program.exercises).some(ex => ex.kg !== null && ex.kg !== undefined);
-}
-
-function standalone() {
-  return Boolean(window.navigator?.standalone || window.matchMedia?.("(display-mode: standalone)").matches);
-}
-
-function importFromHash() {
-  const hash = String(globalThis.location?.hash || "");
-  if (!hash.includes("plan=")) return;
-  try {
-    savePlan(hash);
-    const tip = standalone() ? "" : " 홈 화면 앱을 쓰면 그 앱에서도 「복사한 링크 붙여넣기」를 한 번 눌러 주세요.";
-    setTimeout(() => flash("내 중량표를 불러왔어요 ✓" + tip), 0);
-  } catch (error) {
-    showError(error.message);
-  }
-  try {
-    history.replaceState(null, "", location.pathname + location.search);
-  } catch {
-    // Leaving the fragment in the address bar is harmless.
-  }
+function refreshCoach() {
+  if (typeof fetch !== "function") return Promise.resolve(false);
+  return fetch("./plan.json?t=" + Date.now(), {cache: "no-store"})
+    .then(response => response.ok ? response.json() : null)
+    .then(plan => {
+      if (!validPlan(plan) || newerPlan(coach, plan) !== plan || plan === coach) return false;
+      coach = plan;
+      try {
+        localStorage.setItem(coachKey, JSON.stringify(plan));
+      } catch {
+        // Kept in memory for this visit; the built-in copy covers offline starts.
+      }
+      if (!sheet.open) render();
+      return true;
+    })
+    .catch(() => false);
 }
 
 // ---- records ----
@@ -294,7 +266,7 @@ function routineLabel(id) {
   return program.routines.find(routine => routine.id === id)?.label || id;
 }
 
-// ---- targets: plan → last session's load (+ step in a new program week when every set succeeded) → this session ----
+// ---- targets: 김계란's prescription (Mac) → sessions this phone recorded since → this session ----
 
 function lowerReps(reps) {
   return typeof reps === "string" ? Number(reps.split("-")[0]) : reps;
@@ -305,45 +277,122 @@ function programWeek(day) {
   return Math.floor(Math.round((Date.parse(day) - Date.parse(program.start)) / 86400000) / 7) + 1;
 }
 
-function planKg(id) {
-  const ex = program.exercises[id];
-  if (ex.kg !== null && ex.kg !== undefined) return ex.kg;
-  return personal ? personal.kg[id] ?? null : null;
-}
-
 function loadOf(value, bodyweight) {
   if (!value) return null;
   const kg = bodyweight ? value.added_kg : value.kg;
   return kg ?? null;
 }
 
-// Same rule as gym_log.py target(): the Slack morning message and this screen show the same numbers.
+const whyText = {
+  start: "김계란 시작 무게",
+  same: "지난번과 같게",
+  up_kg: "지난번 모두 성공 → 무게 올림",
+  up_reps: "지난번 모두 성공 → 횟수 올림",
+  up_sets: "지난번 모두 성공 → 세트 되돌림",
+  top: "지난번 모두 성공 · 이 무게 최고 횟수 유지",
+  near: "지난번 근소하게 못 미침 → 그대로",
+  partial: "지난번 세트를 다 못 함 → 그대로",
+  fewer_sets: "뒤 세트에서 힘이 빠짐 → 세트 줄임",
+  fewer_reps: "지난번 차이가 큼 → 횟수 낮춤",
+  lighter: "지난번 차이가 큼 → 무게 낮춤",
+  deload: "3번 연속 못 미침 → 무게 낮춤",
+};
+const upWhy = new Set(["up_kg", "up_reps", "up_sets"]);
+const downWhy = new Set(["lighter", "deload", "fewer_reps", "fewer_sets"]);
+const round2 = value => Math.round(value * 100) / 100;
+
+function firstRx(ex) {
+  return {kg: ex.kg ?? null, reps: ex.target_reps ?? lowerReps(ex.reps), sets: ex.sets, misses: 0, why: "start", since: null, prev: null};
+}
+
+// Same step as gym_log.py coach_step(): all sets made → up (a removed set comes back first); slightly short → same
+// again (third time in a row → one step lighter); far short → one set fewer if the first set made it and there are
+// more than 2, else fewer reps (rep-driven) or a lighter weight (two steps when more than 35% short).
+function coachStep(ex, rx, block) {
+  const bodyweight = Boolean(ex.bodyweight);
+  const tried = block.sets.filter(s => s.state === "done" || s.state === "failed");
+  if (!tried.length) return rx;
+  const targetReps = lowerReps(block.sets[0].planned.reps);
+  const plannedSets = block.sets.length;
+  const loads = tried.filter(performed).map(s => loadOf(s.done, bodyweight));
+  const plannedKg = bodyweight ? block.sets[0].planned.added_kg ?? null : block.sets[0].planned.kg ?? null;
+  const kg = [...loads].reverse().find(x => x !== null) ?? (plannedKg !== null ? plannedKg : rx.kg);
+  const reps = tried.map(s => s.done.reps);
+  const base = {kg, reps: targetReps, sets: plannedSets};
+  const step = ex.progress || {};
+  const stepKg = ex.step_kg || step.kg || 0;
+  const [low, high] = String(ex.reps).split("-").map(Number);
+  const made = tried.map(s => s.state === "done" && s.done.reps >= targetReps);
+  const out = {...base, misses: rx.misses, why: "same"};
+  if (made.every(Boolean) && tried.length === plannedSets) {
+    out.misses = 0;
+    if (plannedSets < ex.sets) Object.assign(out, {sets: plannedSets + 1, why: "up_sets"});
+    else if (step.reps) {
+      if (targetReps < high) Object.assign(out, {reps: Math.min(targetReps + step.reps, high), why: "up_reps"});
+      else if (stepKg && !bodyweight && kg !== null) Object.assign(out, {kg: round2(kg + stepKg), reps: ex.target_reps, why: "up_kg"});
+      else out.why = "top";
+    } else if (step.kg && kg !== null) Object.assign(out, {kg: round2(kg + step.kg), why: "up_kg"});
+  } else if (made.every(Boolean)) {
+    out.why = "partial";
+  } else {
+    const deficit = reps.reduce((sum, r) => sum + Math.max(0, targetReps - r), 0) / (tried.length * targetReps);
+    const near = deficit <= 0.15 && Math.min(...reps) >= targetReps - 2;
+    const lighter = times => Math.max(ex.min_kg ?? stepKg, round2(kg - times * stepKg));
+    if (near && rx.misses + 1 < 3) Object.assign(out, {misses: rx.misses + 1, why: "near"});
+    else if (near) {
+      if (stepKg && !bodyweight && kg !== null && lighter(1) < kg) Object.assign(out, {kg: lighter(1), misses: 0, why: "deload"});
+      else Object.assign(out, {reps: Math.max(1, targetReps - 1), misses: 0, why: "fewer_reps"});
+    } else if (reps[0] >= targetReps && plannedSets > 2) {
+      Object.assign(out, {sets: plannedSets - 1, misses: 0, why: "fewer_sets"});
+    } else {
+      const fewer = Math.max(bodyweight ? 1 : low, Math.min(targetReps - 1, Math.floor(reps.reduce((a, b) => a + b, 0) / reps.length)));
+      if ((bodyweight || step.reps) && fewer < targetReps) Object.assign(out, {reps: fewer, misses: 0, why: "fewer_reps"});
+      else if (stepKg && !bodyweight && kg !== null && lighter(1) < kg) Object.assign(out, {kg: lighter(deficit > 0.35 ? 2 : 1), misses: 0, why: "lighter"});
+      else Object.assign(out, {misses: rx.misses + 1, why: "near"});
+    }
+  }
+  out.prev = ["kg", "reps", "sets"].some(k => out[k] !== base[k]) ? base : null;
+  return out;
+}
+
+function prescription(id, day, excluded) {
+  const ex = program.exercises[id];
+  let rx = coach?.rx?.[id] ? {...coach.rx[id]} : firstRx(ex);
+  const since = rx.since ? Date.parse(rx.since) : -Infinity;
+  const local = liveRecords()
+    .filter(r => r.session_id !== excluded && r.kind === "strength" && (!program.start || r.date >= program.start) &&
+      r.date <= day && Date.parse(r.started_at) > since)
+    .sort((a, b) => Date.parse(a.started_at) - Date.parse(b.started_at));
+  for (const record of local) {
+    for (const block of record.blocks) {
+      if (block.exercise === id && block.sets?.some(s => s.state === "done" || s.state === "failed")) {
+        rx = {...coachStep(ex, rx, block), since: record.started_at};
+      }
+    }
+  }
+  return rx;
+}
+
+function sourceOf(why) {
+  return why === "start" ? "program" : upWhy.has(why) ? "progress" : downWhy.has(why) ? "coach" : "history";
+}
+
+// What the Slack morning message also shows (gym_log.py target()).
 function progressTarget(id, day, excluded) {
   const ex = program.exercises[id];
-  const bodyweight = Boolean(ex.bodyweight);
-  const result = {kg: bodyweight ? null : planKg(id), reps: ex.target_reps ?? lowerReps(ex.reps), range: ex.reps, source: null};
-  if (result.kg !== null) result.source = "program";
-  const past = liveRecords()
-    .filter(r => r.session_id !== excluded && r.kind === "strength" && (!program.start || r.date >= program.start) && r.date <= day)
-    .sort((a, b) => Date.parse(b.started_at) - Date.parse(a.started_at));
-  for (const record of past) {
-    const block = record.blocks.find(b => b.exercise === id && b.sets?.some(performed));
-    if (!block) continue;
-    const loads = block.sets.filter(performed).map(s => loadOf(s.done, bodyweight));
-    const last = [...loads].reverse().find(kg => kg !== null);
-    const lastKg = last ?? (bodyweight ? null : result.kg);
-    const lastReps = lowerReps(block.sets[0].planned.reps);
-    const allDone = block.sets.every(s => s.state === "done" && s.done.reps >= lowerReps(s.planned.reps));
-    Object.assign(result, {kg: lastKg, reps: lastReps, source: "history"});
-    if (allDone && programWeek(record.date) < programWeek(day)) {
-      const step = ex.progress || {};
-      const top = Number(String(ex.reps).split("-")[1]);
-      if (step.reps && lastReps < top) Object.assign(result, {reps: Math.min(lastReps + step.reps, top), source: "progress"});
-      else if (step.kg && lastKg !== null) Object.assign(result, {kg: Math.round((lastKg + step.kg) * 100) / 100, source: "progress"});
-    }
-    break;
-  }
-  return result;
+  const rx = prescription(id, day, excluded);
+  const kg = rx.kg ?? null;
+  return {kg, reps: rx.reps, sets: rx.sets, range: ex.reps, why: rx.why, prev: rx.prev, source: kg === null ? null : sourceOf(rx.why)};
+}
+
+function changeText(target, bodyweight) {
+  const prev = target.prev;
+  if (!prev) return "";
+  const parts = [];
+  if (prev.kg !== target.kg) parts.push(weightText(prev.kg, bodyweight) + "→" + weightText(target.kg, bodyweight));
+  if (prev.reps !== target.reps) parts.push(prev.reps + "→" + target.reps + "회");
+  if (prev.sets !== target.sets) parts.push(prev.sets + "→" + target.sets + "세트");
+  return parts.join(", ");
 }
 
 function makeBlock(options, selected, day, sessionId) {
@@ -355,7 +404,7 @@ function makeBlock(options, selected, day, sessionId) {
   if (goal.kg !== null && goal.source) planned.kg_source = goal.source;
   return {
     exercise: selected, label: ex.label, options, bodyweight: Boolean(ex.bodyweight),
-    sets: Array.from({length: ex.sets}, (_, index) => ({n: index + 1, planned: {...planned}, state: "skipped", done: null}))
+    sets: Array.from({length: goal.sets || ex.sets}, (_, index) => ({n: index + 1, planned: {...planned}, state: "skipped", done: null}))
   };
 }
 
@@ -395,7 +444,7 @@ function needsInput(block, target) {
   return !block.bodyweight && target.kg === null;
 }
 
-const sourceText = {program: "김계란 제안", history: "지난번과 같게", progress: "지난번 모두 성공 → 올림", session: "앞 세트와 같게"};
+const sourceText = {program: "김계란 시작 무게", history: "김계란 처방", progress: "김계란 처방 · 올림", coach: "김계란 처방 · 조정", session: "앞 세트와 같게"};
 
 function rangeText(range) {
   return range ? range.replace("-", "–") + "회 범위" : "";
@@ -646,12 +695,17 @@ function renderBlock(block, i) {
     const helpers = muscleList(ex.assist).filter(name => !main.includes(name));
     title.append(node("p", "주로 " + main.join(" · ") + (helpers.length ? "\n함께 " + helpers.join(" · ") : ""), {className: "muscles"}));
   }
+  const record = state.draft.record;
+  if (ex) {
+    const goal = progressTarget(block.exercise, record.date, record.session_id);
+    const change = changeText(goal, block.bodyweight);
+    title.append(node("p", "김계란: " + whyText[goal.why] + (change ? " (" + change + ")" : ""), {className: "coach-note"}));
+  }
   head.append(title);
   const figure = bodyFigure(ex, "both");
   if (figure) head.append(figure);
   section.append(head);
   const options = block.options.filter(id => id === block.exercise || program.exercises[id]);
-  const record = state.draft.record;
   if (options.length > 1) {
     const select = node("select", null);
     for (const id of options) select.append(node("option", program.exercises[id]?.label || block.label, {value: id, selected: id === block.exercise}));
@@ -1027,45 +1081,22 @@ function renderCleanup() {
   }));
 }
 
-function planControls(parent) {
-  const input = node("input", null, {type: "url", placeholder: "슬랙에 온 링크를 붙여 넣기", autocomplete: "off"});
-  input.setAttribute("aria-label", "중량표 링크");
-  const output = node("output", null);
-  const load = text => {
-    try {
-      savePlan(text);
-      flash("내 중량표를 불러왔어요 ✓");
-      render();
-    } catch (error) {
-      output.textContent = error.message;
-    }
-  };
-  const paste = button("복사한 링크 붙여넣기", () => {
-    if (!navigator.clipboard?.readText) {
-      output.textContent = "아래 칸을 길게 눌러 붙여 넣어 주세요.";
-      return;
-    }
-    navigator.clipboard.readText().then(load, () => { output.textContent = "아래 칸을 길게 눌러 붙여 넣어 주세요."; });
-  }, "primary");
-  parent.append(paste, more("직접 붙여 넣기", input, actions(node("div"), button("불러오기", () => load(input.value)))), output);
-}
-
-function renderPlanCard() {
-  if (planReady()) return;
-  const section = card("내 중량표 불러오기", "notice-card");
-  const stale = personal && personal.r !== program.loads_rev;
-  section.append(node("p", stale ? "중량표가 새로 나왔어요. 지금은 이전 무게를 보여 주고 있어요. 슬랙 #헬스에 온 새 링크로 다시 불러와 주세요." :
-    "김계란이 정한 무게를 이 폰에 넣어요. 슬랙 #헬스에 온 링크를 열거나, 링크를 길게 눌러 복사한 뒤 아래 버튼을 누르세요."));
-  planControls(section);
-}
-
-function renderSettings() {
-  if (personalBuild() || !program.loads_rev) return;
+function renderCoach() {
   const section = card(null, "settings");
-  const box = more("중량표");
-  box.append(node("p", personal?.r === program.loads_rev ?
-    "김계란 중량표(" + program.loads_rev.slice(0, 10) + ")를 쓰는 중이에요." : "아직 중량표가 없어요.", {className: "muted"}));
-  planControls(box);
+  const box = more("김계란 처방 전체");
+  const day = dayString();
+  box.append(node("p", "운동을 기록할 때마다 김계란이 다음 무게·횟수·세트를 조정해요. 다 해내면 올리고, 조금 모자라면 그대로, 많이 모자라면 낮춰요." +
+    (coach ? " 마지막 조정: " + prettyDay(dayString(new Date(coach.generated_at))) + " " + seoulTime.format(new Date(coach.generated_at)) : ""), {className: "muted"}));
+  const list = node("ul", null, {className: "preview"});
+  for (const [id, ex] of Object.entries(program.exercises)) {
+    const target = progressTarget(id, day, null);
+    const item = node("li", null);
+    const text = node("span", null, {className: "what"});
+    text.append(node("span", ex.label, {className: "name"}), node("span", whyText[target.why], {className: "muscles"}));
+    item.append(text, node("span", target.sets + "×" + target.reps + " · " + weightText(target.kg, Boolean(ex.bodyweight)), {className: "dose"}));
+    list.append(item);
+  }
+  box.append(list);
   section.append(box);
 }
 
@@ -1098,15 +1129,15 @@ function routinePreview(routine, day) {
     if (muscleText(ex)) text.append(node("span", muscleText(ex), {className: "muscles"}));
     if (figure) item.append(figure);
     item.append(text,
-      node("span", ex.sets + "×" + target.reps + " · " + load + (target.source === "progress" ? " ↑" : ""), {className: "dose"}));
+      node("span", target.sets + "×" + target.reps + " · " + load + (upWhy.has(target.why) ? " ↑" : downWhy.has(target.why) ? " ↓" : ""), {className: "dose"}));
     list.append(item);
   }
   return list;
 }
 
 function programPhase(day) {
-  if (!program.start || !program.end || day < program.start || day > program.end) return "";
-  return program.weeks + "주 프로그램 · " + programWeek(day) + "주차";
+  if (!program.start || day < program.start) return "";
+  return programWeek(day) + "주차 · 김계란이 기록대로 무게를 조정해요";
 }
 
 function render() {
@@ -1149,7 +1180,6 @@ function render() {
     return;
   }
   renderCleanup();
-  renderPlanCard();
   const title = day.rest ? "쉬는 날" : day.makeup ? "금요일 보충 · " + day.routine.label :
     day.planned ? "오늘의 운동 · " + day.routine.label : "다음 운동 · " + day.routine.label;
   const section = card(title, "today");
@@ -1167,7 +1197,7 @@ function render() {
   renderPending();
   renderProbe();
   renderHistory();
-  renderSettings();
+  renderCoach();
 }
 
 function storageChanged() {
@@ -1180,15 +1210,16 @@ function storageChanged() {
 
 window.addEventListener("storage", event => {
   if (event.key === storageKey || event.key === null) storageChanged();
-  else if (event.key === planKey) {
-    personal = readPlan();
-    render();
+  else if (event.key === coachKey) {
+    loadCoach();
+    if (!sheet.open) render();
   }
 });
 let registration = null;
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) return;
   registration?.update().catch(() => {});
+  refreshCoach();
   if (!sheet.open && dayString() !== seenDate) render();
   else paintRest();
 });
@@ -1220,12 +1251,6 @@ if ("serviceWorker" in navigator) {
     });
   }).catch(() => flash("오프라인 준비를 못 했어요. 인터넷 연결을 확인해 주세요."));
 }
-// Opening the link while the app is already open only changes the fragment, without a reload.
-window.addEventListener("hashchange", () => {
-  if (!String(location.hash).includes("plan=")) return;
-  importFromHash();
-  render();
-});
-personal = readPlan();
-importFromHash();
+loadCoach();
 render();
+refreshCoach();

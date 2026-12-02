@@ -73,6 +73,7 @@ button:active { transform: scale(.98); }
 .exercise-head { display: flex; justify-content: space-between; align-items: flex-start; gap: .75rem; }
 .exercise-head h2 { margin-bottom: .3rem; }
 .exercise-head .muscles { font-size: .88rem; color: var(--muted); white-space: pre-line; margin: 0; }
+.exercise-head .coach-note { font-size: .84rem; font-weight: 650; margin: .45rem 0 0; }
 .exercise-head .body-figure { flex: none; width: 6.4rem; height: 6.2rem; }
 
 /* Sets: open ring = to do, solid black ✓ = done, dashed + ✕ = failed */
