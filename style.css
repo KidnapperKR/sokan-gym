@@ -10,6 +10,8 @@
   --line-strong: #0a0a0a;
   --muted: #6e6e6e;
   --soft: #f0f0f0;
+  --figure-base: #d2d2d2;
+  --figure-assist: #8c8c8c;
   color: var(--ink);
   background: var(--page);
 }
@@ -22,6 +24,8 @@
     --line-strong: #f5f5f5;
     --muted: #a3a3a3;
     --soft: #1d1d1d;
+    --figure-base: #333333;
+    --figure-assist: #8a8a8a;
   }
 }
 * { box-sizing: border-box; }
@@ -54,10 +58,22 @@ button:active { transform: scale(.98); }
 
 /* Today's plan */
 .preview { list-style: none; margin: .2rem 0 .9rem; padding: 0; }
-.preview li { display: flex; justify-content: space-between; gap: 1rem; padding: .62rem 0; border-bottom: 1px solid var(--line); }
+.preview li { display: flex; align-items: center; gap: .8rem; padding: .55rem 0; border-bottom: 1px solid var(--line); }
 .preview li:last-child { border-bottom: 0; }
+.preview .what { flex: 1; min-width: 0; display: grid; }
 .preview .name { font-weight: 600; }
+.preview .muscles { font-size: .8rem; color: var(--muted); }
 .preview .dose { font-variant-numeric: tabular-nums; white-space: nowrap; color: var(--muted); }
+.preview .body-figure { flex: none; width: 3.6rem; height: 3.6rem; padding: .2rem; border-radius: 12px; background: var(--soft); }
+
+/* Muscle figures: worked muscles solid ink, helpers mid grey, the rest of the body a faint outline */
+.body-figure .m-base { fill: var(--figure-base); }
+.body-figure .m-main { fill: var(--ink); }
+.body-figure .m-assist { fill: var(--figure-assist); }
+.exercise-head { display: flex; justify-content: space-between; align-items: flex-start; gap: .75rem; }
+.exercise-head h2 { margin-bottom: .3rem; }
+.exercise-head .muscles { font-size: .88rem; color: var(--muted); white-space: pre-line; margin: 0; }
+.exercise-head .body-figure { flex: none; width: 6.4rem; height: 6.2rem; }
 
 /* Sets: open ring = to do, solid black ✓ = done, dashed + ✕ = failed */
 .exercise h2 { font-size: 1.08rem; }

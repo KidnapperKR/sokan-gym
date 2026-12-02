@@ -4,7 +4,7 @@ const program = globalThis.GYM_PROGRAM;
 const storageKey = "sokan.gym.web.v1";
 const planKey = "sokan.gym.plan.v1";
 const schema = "sokan.gym.v2";
-const appRev = "0.3.0";
+const appRev = "0.4.0";
 const restSeconds = program.rest_seconds || 90;
 const app = document.querySelector("#app");
 const sheet = document.querySelector("#sheet");
@@ -75,6 +75,56 @@ function button(label, action, className = "", title = "") {
   const el = node("button", label, {type: "button", className, title});
   el.addEventListener("click", action);
   return el;
+}
+
+// ---- muscle figures: body outline (body.js) with the worked muscles in solid ink, helpers in grey ----
+const svgNS = "http://www.w3.org/2000/svg";
+const muscleNames = {
+  chest: "가슴", "front-deltoids": "어깨", "back-deltoids": "어깨", triceps: "삼두", biceps: "이두", forearm: "전완",
+  "upper-back": "등", "lower-back": "허리", trapezius: "승모", quadriceps: "허벅지 앞", hamstring: "허벅지 뒤",
+  gluteal: "엉덩이", abductors: "허벅지 안쪽", adductor: "허벅지 안쪽", calves: "종아리", abs: "복근", obliques: "옆구리",
+};
+
+function muscleList(ids) {
+  return [...new Set((ids || []).map(id => muscleNames[id]).filter(Boolean))];
+}
+
+function muscleText(ex) {
+  const main = muscleList(ex.muscles);
+  return [...main, ...muscleList(ex.assist).filter(name => !main.includes(name))].slice(0, 3).join(" · ");
+}
+
+// views: "both" for the exercise card, "best" for list thumbnails (the side with most worked muscles, cropped to it).
+function bodyFigure(ex, views = "both") {
+  if (typeof BODY === "undefined" || !ex?.muscles?.length) return null;
+  const main = new Set(ex.muscles);
+  const assist = new Set(ex.assist || []);
+  const count = side => BODY[side].filter(([m]) => main.has(m)).length;
+  const sides = views === "both" ? ["front", "back"] : [count("back") > count("front") ? "back" : "front"];
+  const svg = document.createElementNS(svgNS, "svg");
+  let box = [0, 0, 100 * sides.length + 6 * (sides.length - 1), 200];
+  if (views !== "both") {
+    const ys = BODY[sides[0]].filter(([m]) => main.has(m) || assist.has(m))
+      .flatMap(([, points]) => points.split(" ").filter((_, k) => k % 2).map(Number));
+    const middle = (Math.min(...ys) + Math.max(...ys)) / 2;
+    const top = Math.max(0, Math.min(100, middle - 50));
+    box = [0, top, 100, 100];
+  }
+  svg.setAttribute("viewBox", box.join(" "));
+  svg.setAttribute("class", "body-figure");
+  svg.setAttribute("aria-hidden", "true");
+  sides.forEach((side, k) => {
+    const group = document.createElementNS(svgNS, "g");
+    if (k) group.setAttribute("transform", "translate(" + (106 * k) + " 0)");
+    for (const [muscle, points] of BODY[side]) {
+      const shape = document.createElementNS(svgNS, "polygon");
+      shape.setAttribute("points", points);
+      shape.setAttribute("class", main.has(muscle) ? "m-main" : assist.has(muscle) ? "m-assist" : "m-base");
+      group.append(shape);
+    }
+    svg.append(group);
+  });
+  return svg;
 }
 
 function card(title, className = "") {
@@ -258,7 +308,7 @@ function programWeek(day) {
 function planKg(id) {
   const ex = program.exercises[id];
   if (ex.kg !== null && ex.kg !== undefined) return ex.kg;
-  return personal?.r === program.loads_rev ? personal.kg[id] ?? null : null;
+  return personal ? personal.kg[id] ?? null : null;
 }
 
 function loadOf(value, bodyweight) {
@@ -586,7 +636,20 @@ function setEditor(i, j, mode = "done") {
 }
 
 function renderBlock(block, i) {
-  const section = card(block.label, "exercise");
+  const section = card(null, "exercise");
+  const ex = program.exercises[block.exercise];
+  const head = node("div", null, {className: "exercise-head"});
+  const title = node("div", null);
+  title.append(node("h2", block.label));
+  if (ex?.muscles?.length) {
+    const main = muscleList(ex.muscles);
+    const helpers = muscleList(ex.assist).filter(name => !main.includes(name));
+    title.append(node("p", "주로 " + main.join(" · ") + (helpers.length ? "\n함께 " + helpers.join(" · ") : ""), {className: "muscles"}));
+  }
+  head.append(title);
+  const figure = bodyFigure(ex, "both");
+  if (figure) head.append(figure);
+  section.append(head);
   const options = block.options.filter(id => id === block.exercise || program.exercises[id]);
   const record = state.draft.record;
   if (options.length > 1) {
@@ -991,7 +1054,7 @@ function renderPlanCard() {
   if (planReady()) return;
   const section = card("내 중량표 불러오기", "notice-card");
   const stale = personal && personal.r !== program.loads_rev;
-  section.append(node("p", stale ? "중량표가 새로 나왔어요. 슬랙 #헬스에 온 새 링크로 다시 불러와 주세요." :
+  section.append(node("p", stale ? "중량표가 새로 나왔어요. 지금은 이전 무게를 보여 주고 있어요. 슬랙 #헬스에 온 새 링크로 다시 불러와 주세요." :
     "김계란이 정한 무게를 이 폰에 넣어요. 슬랙 #헬스에 온 링크를 열거나, 링크를 길게 눌러 복사한 뒤 아래 버튼을 누르세요."));
   planControls(section);
 }
@@ -1029,7 +1092,12 @@ function routinePreview(routine, day) {
     const target = progressTarget(options[0], day, null);
     const load = ex.bodyweight ? weightText(target.kg, true) : target.kg === null ? "무게 미정" : target.kg + "kg";
     const item = node("li", null);
-    item.append(node("span", ex.label, {className: "name"}),
+    const figure = bodyFigure(ex, "best");
+    const text = node("span", null, {className: "what"});
+    text.append(node("span", ex.label, {className: "name"}));
+    if (muscleText(ex)) text.append(node("span", muscleText(ex), {className: "muscles"}));
+    if (figure) item.append(figure);
+    item.append(text,
       node("span", ex.sets + "×" + target.reps + " · " + load + (target.source === "progress" ? " ↑" : ""), {className: "dose"}));
     list.append(item);
   }
