@@ -2,8 +2,9 @@
 
 const program = globalThis.GYM_PROGRAM;
 const storageKey = "sokan.gym.web.v1";
+const planKey = "sokan.gym.plan.v1";
 const schema = "sokan.gym.v2";
-const appRev = "0.2.0";
+const appRev = "0.3.0";
 const restSeconds = program.rest_seconds || 90;
 const app = document.querySelector("#app");
 const sheet = document.querySelector("#sheet");
@@ -13,6 +14,8 @@ const week = document.querySelector("#week");
 const shortcut = "shortcuts://run-shortcut?name=" + encodeURIComponent("SOKAN-gym-save");
 const seoulDate = new Intl.DateTimeFormat("en-CA", {timeZone: "Asia/Seoul", year: "numeric", month: "2-digit", day: "2-digit"});
 const seoulTime = new Intl.DateTimeFormat("en-GB", {timeZone: "Asia/Seoul", hour: "2-digit", minute: "2-digit", hourCycle: "h23"});
+// Records saved on this device before this moment were tests: they are left out of the plan and loads.
+const freshFrom = program.device_records_from ? Date.parse(program.device_records_from) : 0;
 let state = {draft: null, outbox: {}, recent: {}};
 let readable = true;
 let storedRaw;
@@ -22,6 +25,7 @@ let undoTimer;
 let seenDate;
 let restView = null;
 let audio = null;
+let personal = null;
 
 function showError(message) {
   errorBox.textContent = message;
@@ -37,7 +41,7 @@ try {
   }
 } catch {
   readable = false;
-  showError("기기 기록을 읽을 수 없습니다. 저장소 권한이나 용량을 확인하고 다시 여세요.");
+  showError("이 폰에 저장된 기록을 읽지 못했어요. 앱을 완전히 닫았다가 다시 열어 주세요.");
 }
 
 function commit(next) {
@@ -54,7 +58,7 @@ function commit(next) {
     showError("");
     return true;
   } catch {
-    showError("기기에 저장하지 못했습니다. 공간이나 권한을 확인하고 다시 시도하세요.");
+    showError("이 폰에 저장하지 못했어요. 저장 공간을 확인하고 다시 눌러 주세요.");
     const output = sheet.open && sheet.querySelector("output");
     if (output) output.textContent = errorBox.textContent;
     return false;
@@ -84,12 +88,19 @@ function actions(parent, ...buttons) {
   const el = node("div", null, {className: "actions"});
   el.append(...buttons);
   parent.append(el);
+  return el;
 }
 
 function field(label, control) {
   const el = node("label", label, {className: "field"});
   el.append(control);
   return el;
+}
+
+function more(label, ...children) {
+  const box = node("details", null, {className: "more"});
+  box.append(node("summary", label), ...children);
+  return box;
 }
 
 function offset(date) {
@@ -115,6 +126,81 @@ function dayShift(day, amount) {
   return date.toISOString().slice(0, 10);
 }
 
+function prettyDay(day) {
+  const date = new Date(day + "T12:00:00Z");
+  return (date.getUTCMonth() + 1) + "월 " + date.getUTCDate() + "일(" + "일월화수목금토"[date.getUTCDay()] + ")";
+}
+
+// ---- personal loads: the public build carries none; a #plan= link (never sent to the server) or a pasted
+// copy of it stores them on this device. ----
+
+function readPlan() {
+  try {
+    const plan = JSON.parse(localStorage.getItem(planKey) || "null");
+    return plan && typeof plan.kg === "object" ? plan : null;
+  } catch {
+    return null;
+  }
+}
+
+function decodePlan(text) {
+  const match = /plan=([A-Za-z0-9_-]+)/.exec(String(text || "").trim()) || /^([A-Za-z0-9_-]{20,})$/.exec(String(text || "").trim());
+  if (!match) throw new Error("링크를 찾지 못했어요. 슬랙에 온 중량표 링크 전체를 복사해 주세요.");
+  const b64 = match[1].replace(/-/g, "+").replace(/_/g, "/");
+  let plan;
+  try {
+    plan = JSON.parse(atob(b64 + "===".slice((b64.length + 3) % 4)));
+  } catch {
+    throw new Error("링크가 잘렸거나 잘못됐어요. 링크 전체를 다시 복사해 주세요.");
+  }
+  if (plan?.v !== 1 || typeof plan.r !== "string" || !plan.kg || typeof plan.kg !== "object") {
+    throw new Error("중량표 링크가 아니에요.");
+  }
+  const kg = {};
+  for (const [id, value] of Object.entries(plan.kg)) {
+    if (program.exercises[id] && typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 1000) kg[id] = value;
+  }
+  return {v: 1, r: plan.r, kg};
+}
+
+function savePlan(text) {
+  const plan = decodePlan(text);
+  localStorage.setItem(planKey, JSON.stringify({...plan, loaded_at: stamp()}));
+  personal = readPlan();
+  return plan;
+}
+
+function planReady() {
+  return !program.loads_rev || personalBuild() || personal?.r === program.loads_rev;
+}
+
+function personalBuild() {
+  return Object.values(program.exercises).some(ex => ex.kg !== null && ex.kg !== undefined);
+}
+
+function standalone() {
+  return Boolean(window.navigator?.standalone || window.matchMedia?.("(display-mode: standalone)").matches);
+}
+
+function importFromHash() {
+  const hash = String(globalThis.location?.hash || "");
+  if (!hash.includes("plan=")) return;
+  try {
+    savePlan(hash);
+    const tip = standalone() ? "" : " 홈 화면 앱을 쓰면 그 앱에서도 「복사한 링크 붙여넣기」를 한 번 눌러 주세요.";
+    setTimeout(() => flash("내 중량표를 불러왔어요 ✓" + tip), 0);
+  } catch (error) {
+    showError(error.message);
+  }
+  try {
+    history.replaceState(null, "", location.pathname + location.search);
+  } catch {
+    // Leaving the fragment in the address bar is harmless.
+  }
+}
+
+// ---- records ----
+
 // A failed set with at least one rep is real training; a 0-rep attempt is not.
 function performed(set) {
   return set.state === "done" || (set.state === "failed" && set.done?.reps > 0);
@@ -125,11 +211,22 @@ function strengthDone(record) {
     record.blocks.some(block => block.sets?.some(performed)));
 }
 
+function isTest(record) {
+  return Date.parse(record.submitted_at || record.started_at) < freshFrom;
+}
+
+function liveRecords() {
+  return Object.values(state.recent).filter(r => r.status !== "void" && !isTest(r));
+}
+
 function todayCard(day) {
   const weekday = new Date(day + "T12:00:00Z").getUTCDay() || 7;
   const monday = dayShift(day, 1 - weekday);
-  const records = Object.values(state.recent).filter(r => r.status !== "void" && r.date >= monday && r.date <= day);
-  const done = records.filter(strengthDone);
+  const inWeek = r => r.date >= monday && r.date <= day;
+  const prior = (program.prior_sessions || []).filter(inWeek)
+    .map(p => ({date: p.date, routine: p.routine, kind: "strength", status: "completion_only", blocks: [], makeup_for: null}));
+  const records = liveRecords().filter(inWeek);
+  const done = [...prior, ...records.filter(strengthDone)];
   const used = new Set(done.map(r => r.routine));
   const routine = program.routines.find(r => !used.has(r.id)) || program.routines[done.length % program.routines.length];
   let makeup = null;
@@ -147,28 +244,21 @@ function routineLabel(id) {
   return program.routines.find(routine => routine.id === id)?.label || id;
 }
 
-// ---- targets: plan value → last value on this device → value entered earlier in this session ----
+// ---- targets: plan → last session's load (+ step in a new program week when every set succeeded) → this session ----
 
 function lowerReps(reps) {
   return typeof reps === "string" ? Number(reps.split("-")[0]) : reps;
 }
 
-function makeBlock(options, selected) {
-  const ex = program.exercises[selected];
-  const planned = {kg: ex.kg ?? null, reps: ex.target_reps ?? lowerReps(ex.reps)};
-  if (typeof ex.reps === "string") planned.range = ex.reps;
-  return {
-    exercise: selected, label: ex.label, options, bodyweight: Boolean(ex.bodyweight),
-    sets: Array.from({length: ex.sets}, (_, index) => ({n: index + 1, planned: {...planned}, state: "skipped", done: null}))
-  };
+function programWeek(day) {
+  if (!program.start || day < program.start) return 0;
+  return Math.floor(Math.round((Date.parse(day) - Date.parse(program.start)) / 86400000) / 7) + 1;
 }
 
-function history(id, excluded) {
-  return Object.values(state.recent)
-    .filter(r => r.session_id !== excluded && r.status !== "void")
-    .sort((a, b) => Date.parse(b.started_at) - Date.parse(a.started_at))
-    .map(r => r.blocks.find(b => b.exercise === id)?.sets?.map(s => s.done))
-    .find(values => values?.some(Boolean)) || [];
+function planKg(id) {
+  const ex = program.exercises[id];
+  if (ex.kg !== null && ex.kg !== undefined) return ex.kg;
+  return personal?.r === program.loads_rev ? personal.kg[id] ?? null : null;
 }
 
 function loadOf(value, bodyweight) {
@@ -177,20 +267,61 @@ function loadOf(value, bodyweight) {
   return kg ?? null;
 }
 
-function targetFor(block, j, sessionId) {
-  const base = block.sets[j].planned;
-  const target = {kg: null, reps: lowerReps(base.reps), source: null};
-  const range = base.range || (typeof base.reps === "string" ? base.reps : null);
+// Same rule as gym_log.py target(): the Slack morning message and this screen show the same numbers.
+function progressTarget(id, day, excluded) {
+  const ex = program.exercises[id];
+  const bodyweight = Boolean(ex.bodyweight);
+  const result = {kg: bodyweight ? null : planKg(id), reps: ex.target_reps ?? lowerReps(ex.reps), range: ex.reps, source: null};
+  if (result.kg !== null) result.source = "program";
+  const past = liveRecords()
+    .filter(r => r.session_id !== excluded && r.kind === "strength" && (!program.start || r.date >= program.start) && r.date <= day)
+    .sort((a, b) => Date.parse(b.started_at) - Date.parse(a.started_at));
+  for (const record of past) {
+    const block = record.blocks.find(b => b.exercise === id && b.sets?.some(performed));
+    if (!block) continue;
+    const loads = block.sets.filter(performed).map(s => loadOf(s.done, bodyweight));
+    const last = [...loads].reverse().find(kg => kg !== null);
+    const lastKg = last ?? (bodyweight ? null : result.kg);
+    const lastReps = lowerReps(block.sets[0].planned.reps);
+    const allDone = block.sets.every(s => s.state === "done" && s.done.reps >= lowerReps(s.planned.reps));
+    Object.assign(result, {kg: lastKg, reps: lastReps, source: "history"});
+    if (allDone && programWeek(record.date) < programWeek(day)) {
+      const step = ex.progress || {};
+      const top = Number(String(ex.reps).split("-")[1]);
+      if (step.reps && lastReps < top) Object.assign(result, {reps: Math.min(lastReps + step.reps, top), source: "progress"});
+      else if (step.kg && lastKg !== null) Object.assign(result, {kg: Math.round((lastKg + step.kg) * 100) / 100, source: "progress"});
+    }
+    break;
+  }
+  return result;
+}
+
+function makeBlock(options, selected, day, sessionId) {
+  const ex = program.exercises[selected];
+  const goal = progressTarget(selected, day, sessionId);
+  const planned = {kg: ex.bodyweight ? null : goal.kg, reps: goal.reps};
+  if (ex.bodyweight && goal.kg !== null) planned.added_kg = goal.kg;
+  if (typeof ex.reps === "string") planned.range = ex.reps;
+  if (goal.kg !== null && goal.source) planned.kg_source = goal.source;
+  return {
+    exercise: selected, label: ex.label, options, bodyweight: Boolean(ex.bodyweight),
+    sets: Array.from({length: ex.sets}, (_, index) => ({n: index + 1, planned: {...planned}, state: "skipped", done: null}))
+  };
+}
+
+// A set's goal was fixed when the block was made; a load still missing then (no plan yet) is filled from the plan now.
+function targetFor(block, j, record) {
+  const planned = block.sets[j].planned;
+  const own = block.bodyweight ? planned.added_kg ?? null : planned.kg ?? null;
+  const fresh = own === null && program.exercises[block.exercise] ? progressTarget(block.exercise, record.date, record.session_id) : null;
+  const target = own !== null ? {kg: own, reps: lowerReps(planned.reps), source: planned.kg_source || "program"} :
+    {kg: fresh?.kg ?? null, reps: lowerReps(planned.reps), source: fresh?.source ?? null};
+  const range = planned.range || (typeof planned.reps === "string" ? planned.reps : null);
   if (range) target.range = range;
   for (let k = j - 1; k >= 0; k--) {
     const kg = loadOf(block.sets[k].done, block.bodyweight);
     if (kg !== null) return {...target, kg, source: "session"};
   }
-  const past = history(block.exercise, sessionId);
-  const kg = loadOf(past[j], block.bodyweight) ?? loadOf(past.filter(Boolean).at(-1), block.bodyweight);
-  if (kg !== null) return {...target, kg, source: "history"};
-  const planned = block.bodyweight ? base.added_kg ?? null : base.kg;
-  if (planned !== null && planned !== undefined) return {...target, kg: planned, source: "program"};
   return target;
 }
 
@@ -203,18 +334,22 @@ function plannedFrom(target, bodyweight) {
 }
 
 function weightText(kg, bodyweight) {
-  return bodyweight ? (kg == null ? "체중" : "체중 +" + kg + "kg") : (kg == null ? "중량 미입력" : kg + "kg");
+  return bodyweight ? (kg == null ? "맨몸" : "맨몸 +" + kg + "kg") : (kg == null ? "무게 미정" : kg + "kg");
 }
 
 function setText(value, bodyweight) {
-  return weightText(bodyweight ? value.added_kg : value.kg, bodyweight) + " × " + String(value.reps).replace("-", "–");
+  return weightText(bodyweight ? value.added_kg : value.kg, bodyweight) + " × " + String(value.reps).replace("-", "–") + "회";
 }
 
 function needsInput(block, target) {
   return !block.bodyweight && target.kg === null;
 }
 
-const sourceText = {program: "계획 제안", history: "지난번 값", session: "앞 세트 값"};
+const sourceText = {program: "김계란 제안", history: "지난번과 같게", progress: "지난번 모두 성공 → 올림", session: "앞 세트와 같게"};
+
+function rangeText(range) {
+  return range ? range.replace("-", "–") + "회 범위" : "";
+}
 
 // ---- rest timer: absolute end time, so background and reload resume correctly ----
 
@@ -293,13 +428,13 @@ function paintRest() {
   }
   if (phase === "idle") {
     restView.time.textContent = "휴식 " + clock(restSeconds * 1000);
-    restView.status.textContent = "세트를 체크하거나 실패를 기록하면 자동으로 시작합니다.";
+    restView.status.textContent = "세트를 체크하면 바로 시작돼요.";
   } else if (phase === "running") {
     restView.time.textContent = clock(rest.ends - now);
-    restView.status.textContent = "휴식 중 · 잠금 화면 알림은 없습니다. 앱으로 돌아오면 남은 시간을 다시 계산합니다.";
+    restView.status.textContent = "쉬는 중 · 앱을 열어 두면 끝날 때 알려요.";
   } else {
     restView.time.textContent = "휴식 끝";
-    restView.status.textContent = clock(now - rest.ends) + " 지남 · 다음 세트를 시작하세요.";
+    restView.status.textContent = clock(now - rest.ends) + " 지났어요 · 다음 세트 시작!";
   }
 }
 
@@ -312,13 +447,14 @@ function start(kind) {
   if (state.draft || current.rest || (kind === "run" && current.makeup)) return render();
   // Re-evaluate at the actual start in case the page crossed midnight.
   const isRun = kind === "run";
+  const sessionId = crypto.randomUUID();
   const record = {
-    schema, session_id: crypto.randomUUID(), rev: 1,
+    schema, session_id: sessionId, rev: 1,
     status: kind === "check" ? "completion_only" : "completed",
     kind: isRun ? "run" : "strength", date: day, started_at: stamp(date),
     routine: isRun ? null : current.routine.id, program_rev: program.rev,
     makeup_for: isRun ? null : current.makeup, note: "",
-    blocks: kind === "strength" ? current.routine.blocks.map(options => makeBlock(options, options[0])) : [],
+    blocks: kind === "strength" ? current.routine.blocks.map(options => makeBlock(options, options[0], day, sessionId)) : [],
     device: {app: "sokan-gym-web", app_rev: appRev, tz: offset(date)}
   };
   const draft = {record, rest: null, run: {enabled: isRun, minutes: isRun ? program.run_minutes.standalone : program.run_minutes.attached[0], km: "", pace: ""}};
@@ -368,9 +504,9 @@ function setResult(blockIndex, setIndex, result) {
     item.planned = plannedFrom(result.target, block.bodyweight);
     draft.rest = {ends: Date.now() + restSeconds * 1000, seconds: restSeconds};
   })) return false;
-  flash(!result ? "체크 해제" : result.state === "failed" ?
-    (result.done.reps === 0 ? "0회 실패로 저장 · 휴식 시작" : "목표 미달 " + result.done.reps + "회로 저장 · 휴식 시작") :
-    "세트 저장 · 휴식 시작");
+  flash(!result ? "체크를 풀었어요" : result.state === "failed" ?
+    (result.done.reps === 0 ? "0회로 저장 · 휴식 시작" : result.done.reps + "회만 함으로 저장 · 휴식 시작") :
+    "세트 완료 · 휴식 시작");
   notice.append(button("되돌리기", () => {
     if (editDraft(draft => {
       draft.record.blocks[blockIndex].sets[setIndex] = previous;
@@ -407,7 +543,7 @@ function stepper(label, input, seed = 0) {
 function setEditor(i, j, mode = "done") {
   const block = state.draft.record.blocks[i];
   const item = block.sets[j];
-  const target = targetFor(block, j, state.draft.record.session_id);
+  const target = targetFor(block, j, state.draft.record);
   const failing = mode === "fail";
   const current = item.done && (failing ? item.state === "failed" : item.state === "done") ? item.done : null;
   const kgSeed = item.done ? loadOf(item.done, block.bodyweight) : target.kg;
@@ -415,31 +551,31 @@ function setEditor(i, j, mode = "done") {
   // Fractional loads can be typed. The +/- controls move by 0.5 kg (bodyweight additions by 1.25).
   kg.step = block.bodyweight ? "1.25" : "0.5";
   const reps = numberInput(current ? current.reps : failing ? "" : target.reps, "1", 10000);
-  openSheet(block.label + " · " + item.n + "세트" + (failing ? " 실패 기록" : ""));
+  openSheet(block.label + " · " + item.n + "세트" + (failing ? " · 목표만큼 못 했어요" : ""));
   const goal = "목표 " + weightText(target.kg, block.bodyweight) + " × " + target.reps + "회" +
-    (target.range ? " (범위 " + target.range.replace("-", "–") + ")" : "");
+    (target.range ? " · " + rangeText(target.range) : "");
   sheet.append(node("p", goal, {className: "muted"}));
   if (needsInput(block, target) && !failing) {
-    sheet.append(node("p", "첫 입력 필요 · 여기 넣은 중량을 다음 세트와 다음 운동에 다시 씁니다.", {className: "hint"}));
+    sheet.append(node("p", "든 무게를 넣어 주세요. 다음 세트부터는 체크 한 번이면 돼요.", {className: "hint"}));
   }
   const output = node("output", null);
-  sheet.append(stepper(block.bodyweight ? "추가 중량 kg (선택)" : "실제 중량 kg (미입력 가능)", kg, target.kg ?? 0),
-    stepper(failing ? "실제로 한 반복 수" : "실제 반복 수", reps, failing ? Math.max(target.reps - 1, 0) : target.reps));
+  sheet.append(stepper(block.bodyweight ? "추가 무게 kg (선택)" : "무게 kg", kg, target.kg ?? 0),
+    stepper(failing ? "실제로 한 횟수" : "횟수", reps, failing ? Math.max(target.reps - 1, 0) : target.reps));
   if (failing) {
-    sheet.append(node("p", "목표보다 적게 한 반복 수를 넣습니다. 한 번도 못 들었으면 0회.", {className: "muted"}));
-    actions(sheet, button("0회 (시도 실패)", () => { reps.value = "0"; }));
+    sheet.append(node("p", "실제로 한 횟수를 넣어요. 한 번도 못 들었으면 0회.", {className: "muted"}));
+    actions(sheet, button("0회 (한 번도 못 함)", () => { reps.value = "0"; }));
   }
   sheet.append(output);
-  actions(sheet, button(failing ? "실패 기록" : "기록", () => {
+  actions(sheet, button(failing ? "실패로 저장" : "저장", () => {
     const kgValue = kg.value === "" && !kg.validity.badInput ? null : kg.valueAsNumber;
     const count = reps.valueAsNumber;
     if (!reps.checkValidity() || reps.value === "" || !Number.isInteger(count) || count < 0 || (kgValue !== null &&
       (!Number.isFinite(kgValue) || kgValue < 0 || kgValue > 1000000))) {
-      output.textContent = "중량은 0 이상, 반복 수는 0 이상의 정수로 입력하세요.";
+      output.textContent = "무게는 0 이상, 횟수는 0 이상의 정수로 넣어 주세요.";
       return;
     }
     if (failing && count >= target.reps) {
-      output.textContent = "목표 " + target.reps + "회 이상 했다면 체크(완료)로 기록하세요.";
+      output.textContent = "목표 " + target.reps + "회를 다 했다면 ✓ 체크로 저장해 주세요.";
       return;
     }
     const done = {kg: block.bodyweight ? null : kgValue, reps: count};
@@ -450,50 +586,50 @@ function setEditor(i, j, mode = "done") {
 }
 
 function renderBlock(block, i) {
-  const section = card(block.label);
+  const section = card(block.label, "exercise");
   const options = block.options.filter(id => id === block.exercise || program.exercises[id]);
+  const record = state.draft.record;
   if (options.length > 1) {
     const select = node("select", null);
     for (const id of options) select.append(node("option", program.exercises[id]?.label || block.label, {value: id, selected: id === block.exercise}));
     select.addEventListener("change", () => {
-      if (block.sets.some(set => set.done) && !confirm("종목을 바꾸면 이 종목의 체크가 초기화됩니다.")) {
+      if (block.sets.some(set => set.done) && !confirm("종목을 바꾸면 이 종목에 체크한 세트가 지워져요.")) {
         select.value = block.exercise;
         return;
       }
       clearUndo();
       if (!editDraft(draft => {
-        draft.record.blocks[i] = makeBlock(block.options, select.value);
+        draft.record.blocks[i] = makeBlock(block.options, select.value, record.date, record.session_id);
       })) select.value = block.exercise;
     });
     section.append(field("종목 바꾸기", select));
   }
-  const sessionId = state.draft.record.session_id;
   block.sets.forEach((item, j) => {
-    const target = item.state === "skipped" ? targetFor(block, j, sessionId) :
+    const target = item.state === "skipped" ? targetFor(block, j, record) :
       {kg: block.bodyweight ? item.planned.added_kg ?? null : item.planned.kg, reps: lowerReps(item.planned.reps),
         range: item.planned.range, source: item.planned.kg_source};
     const row = node("div", null, {className: "set"});
     row.dataset.state = item.state;
-    const goal = needsInput(block, target) ? target.reps + "회 (중량은 첫 입력)" : weightText(target.kg, block.bodyweight) + " × " + target.reps;
+    const goal = needsInput(block, target) ? target.reps + "회 · 무게 미정" : weightText(target.kg, block.bodyweight) + " × " + target.reps;
     let main;
     let hint;
     if (item.state === "done") {
       main = item.n + "세트 · " + setText(item.done, block.bodyweight);
-      hint = "목표 " + goal;
+      hint = "완료 · 목표 " + goal;
     } else if (item.state === "failed") {
-      main = item.n + "세트 · " + (item.done.reps === 0 ? "0회 실패 · " : "실패 · ") + setText(item.done, block.bodyweight);
+      main = item.n + "세트 · " + (item.done.reps === 0 ? "0회 · " : "실패 · ") + setText(item.done, block.bodyweight);
       hint = "목표 " + goal;
     } else if (needsInput(block, target)) {
-      main = item.n + "세트 · 첫 입력 필요 × " + target.reps;
-      hint = "중량을 넣으면 다음부터 체크 한 번" + (target.range ? " · 범위 " + target.range.replace("-", "–") : "");
+      main = item.n + "세트 · 무게 미정 × " + target.reps;
+      hint = "눌러서 든 무게를 넣어 주세요" + (target.range ? " · " + rangeText(target.range) : "");
     } else {
       main = item.n + "세트 · " + goal;
-      hint = (target.source ? sourceText[target.source] : "맨몸") + (target.range ? " · 범위 " + target.range.replace("-", "–") : "");
+      hint = (target.source ? sourceText[target.source] : "맨몸") + (target.range ? " · " + rangeText(target.range) : "");
     }
-    const details = button(main, () => setEditor(i, j, item.state === "failed" ? "fail" : "done"));
+    const details = button(main, () => setEditor(i, j, item.state === "failed" ? "fail" : "done"), "set-main");
     details.append(node("small", hint));
     const recorded = item.state !== "skipped";
-    const check = button(item.state === "done" ? "✓" : recorded ? "↺" : "○", () => {
+    const check = button(item.state === "done" ? "✓" : recorded ? "↺" : "", () => {
       if (recorded) setResult(i, j, null);
       else if (needsInput(block, target)) setEditor(i, j, "done");
       else {
@@ -504,7 +640,7 @@ function renderBlock(block, i) {
     }, "check");
     check.setAttribute("aria-label", block.label + " " + item.n + "세트 " + (recorded ? "해제" : "체크"));
     check.setAttribute("aria-pressed", String(item.state === "done"));
-    const fail = button("실패", () => setEditor(i, j, "fail"), "fail");
+    const fail = button(item.state === "failed" ? "✕" : "실패", () => setEditor(i, j, "fail"), "fail");
     fail.setAttribute("aria-label", block.label + " " + item.n + "세트 실패");
     row.append(details, check, fail);
     section.append(row);
@@ -527,18 +663,18 @@ function paceText(seconds) {
 
 function renderRun(draft) {
   const section = card("러닝");
-  const standalone = draft.record.kind === "run";
-  if (!standalone) {
+  const standaloneRun = draft.record.kind === "run";
+  if (!standaloneRun) {
     const toggle = node("input", null, {type: "checkbox", checked: draft.run.enabled});
     toggle.addEventListener("change", () => {
       clearUndo();
       if (!editDraft(copy => { copy.run.enabled = toggle.checked; })) toggle.checked = draft.run.enabled;
     });
-    section.append(field("러닝 붙이기", toggle));
+    section.append(field("러닝도 했어요", toggle));
   }
   if (!draft.run.enabled) return;
   const minutes = node("select", null);
-  const choices = standalone ? [program.run_minutes.standalone] : program.run_minutes.attached;
+  const choices = standaloneRun ? [program.run_minutes.standalone] : program.run_minutes.attached;
   for (const n of new Set([...choices, draft.run.minutes])) {
     minutes.append(node("option", n + "분", {value: String(n), selected: n === draft.run.minutes}));
   }
@@ -556,7 +692,7 @@ function renderRun(draft) {
     autocomplete: "off", maxLength: 5});
   const paceHint = node("small", "", {className: "muted"});
   const checkPace = () => {
-    paceHint.textContent = Number.isNaN(parsePace(pace.value)) ? "5:30처럼 분:초로 입력하세요 (2:00~20:00/km)" : "";
+    paceHint.textContent = Number.isNaN(parsePace(pace.value)) ? "5:30처럼 분:초로 넣어 주세요 (2:00~20:00/km)" : "";
   };
   pace.addEventListener("input", () => {
     clearUndo();
@@ -570,6 +706,8 @@ function renderRun(draft) {
   section.append(field("시간", minutes), field("거리 km (선택)", distance), paceField);
 }
 
+// ---- sending to the Mac: the shortcut saves one file to iCloud; the Mac collects it ----
+
 function entryId(record) {
   return record.session_id + "-r" + record.rev;
 }
@@ -582,7 +720,7 @@ function queueRecord(record) {
   const entry = {record, filename: fileName(record), json: JSON.stringify(record)};
   const outbox = {...state.outbox, [entryId(record)]: entry};
   const recent = {...state.recent, [record.session_id]: record};
-  if (!commit({draft: null, outbox, recent})) return null;
+  if (!commit({...state, draft: null, outbox, recent})) return null;
   clearUndo();
   restingDraft = false;
   sheet.close();
@@ -599,16 +737,25 @@ function handoff(entry, mode) {
     link.click();
     link.remove();
     setTimeout(() => URL.revokeObjectURL(url), 30000);
-    flash("파일 앱에서 저장을 확인하세요.");
+    flash("파일로 저장했어요. 파일 앱 › iCloud Drive › 단축어 › SOKAN-gym 폴더로 옮기면 Mac이 가져가요.");
   } else if (mode === "copy") {
-    navigator.clipboard?.writeText(envelope).then(
-      () => flash("복사했습니다. ‘클립보드로 단축어 열기’를 누르세요."),
-      () => flash("복사에 실패했습니다. JSON 파일 저장을 이용하세요.")
+    if (!navigator.clipboard) {
+      flash("이 브라우저는 복사를 못 해요. ‘파일로 저장’을 써 주세요.");
+      return;
+    }
+    navigator.clipboard.writeText(envelope).then(
+      () => { location.href = shortcut + "&input=clipboard"; },
+      () => flash("복사하지 못했어요. ‘파일로 저장’을 써 주세요.")
     );
-    if (!navigator.clipboard) flash("이 브라우저에서 복사할 수 없습니다. JSON 파일 저장을 이용하세요.");
   } else {
-    location.href = shortcut + (mode === "clipboard" ? "&input=clipboard" : "&input=text&text=" + encodeURIComponent(envelope));
+    location.href = shortcut + "&input=text&text=" + encodeURIComponent(envelope);
   }
+}
+
+function sendMenu(send) {
+  return more("다른 방법으로 보내기",
+    node("p", "보내기가 안 될 때만 쓰세요.", {className: "muted"}),
+    actions(node("div"), button("복사해서 보내기", () => send("copy")), button("파일로 저장", () => send("download"))));
 }
 
 function runSummary(run) {
@@ -625,16 +772,17 @@ function finishSheet() {
   openSheet("운동 끝내기");
   const failed = count(set => set.state === "failed");
   const zero = count(set => set.state === "failed" && set.done.reps === 0);
+  const skipped = count(set => set.state === "skipped");
   const summary = record.kind === "run" ? runSummary(run) : record.status === "completion_only" ?
-    "근력운동 완료만 기록" : "완료 " + count(set => set.state === "done") + "세트 · 실패 " + failed + "세트" +
-    (failed ? " (목표 미달 " + (failed - zero) + " · 0회 " + zero + ")" : "") + " · 미체크 " +
-    count(set => set.state === "skipped") + "세트는 미수행으로 저장";
-  const note = node("textarea", null, {value: record.note, rows: 3, maxLength: 2000});
+    "오늘 운동했음만 기록해요" : "완료 " + count(set => set.state === "done") + "세트" +
+    (failed ? " · 실패 " + failed + "세트" + (zero ? " (0회 " + zero + ")" : "") : "") +
+    (skipped ? " · 안 한 세트 " + skipped + "개" : "");
+  const note = node("textarea", null, {value: record.note, rows: 3, maxLength: 2000, placeholder: "컨디션, 통증, 기구 메모 등"});
   note.addEventListener("input", () => {
     const value = note.value;
     editDraft(draft => { draft.record.note = value; }, false);
   });
-  sheet.append(node("p", summary));
+  sheet.append(node("p", summary, {className: "summary"}));
   if (record.kind === "strength" && run.enabled) sheet.append(node("p", runSummary(run), {className: "muted"}));
   sheet.append(field("메모 (선택)", note));
   const output = node("output", null);
@@ -643,19 +791,19 @@ function finishSheet() {
     if (!state.draft) return;
     const km = run.km === "" ? null : Number(run.km);
     if (run.enabled && km !== null && (!Number.isFinite(km) || km <= 0 || km > 1000000)) {
-      output.textContent = "러닝 거리는 비우거나 0보다 큰 숫자를 입력하세요.";
+      output.textContent = "러닝 거리는 비우거나 0보다 큰 숫자로 넣어 주세요.";
       return;
     }
     const pace = run.enabled ? parsePace(run.pace) : null;
     if (Number.isNaN(pace)) {
-      output.textContent = "페이스는 비우거나 5:30처럼 분:초로 입력하세요 (2:00~20:00/km).";
+      output.textContent = "페이스는 비우거나 5:30처럼 분:초로 넣어 주세요 (2:00~20:00/km).";
       return;
     }
     const blocks = record.blocks.map(block => ({
       exercise: block.exercise, label: block.label,
       sets: block.sets.map((set, j) => ({
         n: set.n, state: set.state, done: set.done,
-        planned: set.state === "skipped" ? plannedFrom(targetFor(block, j, record.session_id), block.bodyweight) : set.planned
+        planned: set.state === "skipped" ? plannedFrom(targetFor(block, j, record), block.bodyweight) : set.planned
       }))
     }));
     if (run.enabled) {
@@ -668,12 +816,12 @@ function finishSheet() {
     const entry = queueRecord({...record, schema, note: note.value, blocks, ended_at: record.ended_at || time, submitted_at: time});
     if (entry) handoff(entry, mode);
   }
-  actions(sheet, button("저장 및 단축어 열기", () => save("text"), "primary"),
-    button("JSON 파일 저장", () => save("download")), button("돌아가기", () => sheet.close()));
+  actions(sheet, button("저장하고 Mac으로 보내기", () => save("text"), "primary"), button("돌아가기", () => sheet.close()));
+  sheet.append(sendMenu(save));
 }
 
 function safeDiscard() {
-  if (confirm("이 초안을 폐기할까요?") && commit({...state, draft: null})) {
+  if (confirm("지금까지 체크한 내용을 버릴까요?") && commit({...state, draft: null})) {
     clearUndo();
     render();
   }
@@ -702,16 +850,33 @@ function editRecent(record) {
 }
 
 function voidRecent(record) {
-  if (state.draft || !confirm("이 운동을 취소하는 새 버전을 저장할까요?")) return;
-  openSheet("운동 취소");
-  sheet.append(node("p", "취소 버전도 파일로 저장해야 Mac에 반영됩니다."), node("output", null));
+  if (state.draft) return;
+  openSheet("이 운동 취소");
+  sheet.append(node("p", prettyDay(record.date) + " " + recordLabel(record) + " 기록을 취소해요. Mac에도 취소했다고 알려야 반영돼요."),
+    node("output", null));
   const cancelRecord = mode => {
     const submitted_at = stamp(new Date(Math.max(Date.now(), Date.parse(record.submitted_at))));
     const entry = queueRecord({...record, rev: record.rev + 1, status: "void", submitted_at});
     if (entry) handoff(entry, mode);
   };
-  actions(sheet, button("취소 저장 및 단축어 열기", () => cancelRecord("text"), "primary"),
-    button("취소 JSON 파일 저장", () => cancelRecord("download")), button("돌아가기", () => sheet.close()));
+  actions(sheet, button("취소하고 Mac에 알리기", () => cancelRecord("text"), "primary"), button("돌아가기", () => sheet.close()));
+  sheet.append(sendMenu(cancelRecord));
+}
+
+function forgetSessions(ids) {
+  const keep = record => !ids.has(record.session_id);
+  const recent = Object.fromEntries(Object.entries(state.recent).filter(([, r]) => keep(r)));
+  const outbox = Object.fromEntries(Object.entries(state.outbox).filter(([, e]) => keep(e.record)));
+  const draft = state.draft && !keep(state.draft.record) ? null : state.draft;
+  return commit({...state, draft, outbox, recent});
+}
+
+function forgetRecent(record) {
+  if (!confirm("이 기록을 이 폰에서만 지울까요? Mac에 이미 보낸 기록은 그대로 남아요.")) return;
+  if (forgetSessions(new Set([record.session_id]))) {
+    flash("이 폰에서 지웠어요");
+    render();
+  }
 }
 
 function recordLabel(record) {
@@ -720,43 +885,125 @@ function recordLabel(record) {
   return run ? runSummary({minutes: run.minutes, km: run.km, pace: paceText(run.pace_s_per_km)}) : "러닝";
 }
 
-function renderHistory() {
-  const pending = Object.values(state.outbox).reverse();
-  const recent = Object.values(state.recent).sort((a, b) => Date.parse(b.submitted_at) - Date.parse(a.submitted_at));
-  if (!pending.length && !recent.length) return;
-  const section = card(null);
-  if (pending.length) {
-    const box = node("details", null, {open: true});
-    box.append(node("summary", "전송 확인 대기 " + pending.length + "건"));
-    for (const entry of pending) {
-      const line = node("div", null, {className: "entry"});
-      line.append(node("p", entry.filename));
-      actions(line, button("단축어 다시 열기", () => handoff(entry, "text")),
-        button("입력 복사", () => handoff(entry, "copy")), button("클립보드로 단축어 열기", () => handoff(entry, "clipboard")),
-        button("JSON 다시 받기", () => handoff(entry, "download")),
-        button("파일 저장 확인", () => {
-          if (!confirm("단축어 성공 알림 또는 파일 앱에서 파일을 확인했나요?")) return;
-          const outbox = {...state.outbox};
-          delete outbox[entryId(entry.record)];
-          if (commit({...state, outbox})) render();
-        }));
-      box.append(line);
-    }
-    section.append(box);
+function recordSummary(record) {
+  if (record.status === "void") return "취소한 기록";
+  if (record.kind === "run") return "";
+  if (record.status === "completion_only") return "운동했음만 기록";
+  const sets = record.blocks.flatMap(block => block.sets || []);
+  const done = sets.filter(set => set.state === "done").length;
+  const failed = sets.filter(set => set.state === "failed").length;
+  return "완료 " + done + "세트" + (failed ? " · 실패 " + failed : "");
+}
+
+function recordTitle(record) {
+  return [prettyDay(record.date) + " " + recordLabel(record), recordSummary(record)].filter(Boolean).join(" · ");
+}
+
+function renderPending() {
+  // Test records wait in the cleanup card instead of asking to be sent.
+  const pending = Object.values(state.outbox).filter(entry => !isTest(entry.record)).reverse();
+  if (!pending.length) return;
+  const section = card("Mac으로 보냈나요?", "pending");
+  section.append(node("p", "단축어에서 ‘SOKAN 운동 파일 저장됨’ 알림을 봤다면 ‘보냈어요’를 눌러 주세요.", {className: "muted"}));
+  for (const entry of pending) {
+    const line = node("div", null, {className: "entry"});
+    line.append(node("p", recordTitle(entry.record), {className: "entry-title"}));
+    actions(line, button("보냈어요 ✓", () => {
+      const outbox = {...state.outbox};
+      delete outbox[entryId(entry.record)];
+      if (commit({...state, outbox})) render();
+    }, "primary"), button("다시 보내기", () => handoff(entry, "text")));
+    line.append(sendMenu(mode => handoff(entry, mode)));
+    section.append(line);
   }
+}
+
+function renderHistory() {
+  const recent = Object.values(state.recent).sort((a, b) => Date.parse(b.submitted_at) - Date.parse(a.submitted_at));
+  if (!recent.length) return;
+  const section = card(null, "history");
   const list = node("details", null);
   list.append(node("summary", "최근 기록"));
   for (const record of recent.slice(0, 30)) {
     const line = node("div", null, {className: "entry"});
-    const status = record.status === "void" ? "취소됨" : record.status === "completion_only" ? "완료만" : "세션 종료";
-    const sent = state.outbox[entryId(record)] ? "전송 확인 대기" : "파일 저장됨";
-    line.append(node("p", [record.date, recordLabel(record), status, sent, "r" + record.rev].join(" · ")));
-    if (record.status !== "void" && !state.draft) {
-      actions(line, button("수정", () => editRecent(record)), button("취소", () => voidRecent(record), "danger"));
+    const sent = state.outbox[entryId(record)] ? "아직 Mac으로 안 보냄" : "Mac으로 보냄 ✓";
+    line.append(node("p", recordTitle(record), {className: "entry-title"}),
+      node("p", (isTest(record) ? "테스트 기록 · " : "") + sent, {className: "muted"}));
+    if (!state.draft) {
+      const buttons = record.status !== "void" ?
+        [button("고치기", () => editRecent(record)), button("운동 취소", () => voidRecent(record))] : [];
+      actions(line, ...buttons, button("이 폰에서 지우기", () => forgetRecent(record), "quiet"));
     }
     list.append(line);
   }
   section.append(list);
+}
+
+function testSessions() {
+  if (!freshFrom) return new Set();
+  const ids = Object.values(state.recent).filter(isTest).map(r => r.session_id);
+  for (const entry of Object.values(state.outbox)) if (isTest(entry.record)) ids.push(entry.record.session_id);
+  if (state.draft && Date.parse(state.draft.record.started_at) < freshFrom) ids.push(state.draft.record.session_id);
+  return new Set(ids);
+}
+
+function renderCleanup() {
+  const ids = testSessions();
+  if (!ids.size || state.cleanup_dismissed === program.device_records_from) return;
+  const when = new Date(freshFrom);
+  const section = card("테스트 기록 정리", "notice-card");
+  section.append(node("p", prettyDay(dayString(when)) + " " + seoulTime.format(when) + " 전에 남긴 기록 " + ids.size +
+    "개는 테스트라서 계획과 무게 계산에서 빼고 있어요. 이 폰에서 지울까요? Mac 기록에는 영향이 없어요."));
+  actions(section, button("테스트 기록 지우기", () => {
+    if (forgetSessions(ids)) {
+      flash("테스트 기록을 지웠어요");
+      render();
+    }
+  }, "primary"), button("그대로 두기", () => {
+    if (commit({...state, cleanup_dismissed: program.device_records_from})) render();
+  }));
+}
+
+function planControls(parent) {
+  const input = node("input", null, {type: "url", placeholder: "슬랙에 온 링크를 붙여 넣기", autocomplete: "off"});
+  input.setAttribute("aria-label", "중량표 링크");
+  const output = node("output", null);
+  const load = text => {
+    try {
+      savePlan(text);
+      flash("내 중량표를 불러왔어요 ✓");
+      render();
+    } catch (error) {
+      output.textContent = error.message;
+    }
+  };
+  const paste = button("복사한 링크 붙여넣기", () => {
+    if (!navigator.clipboard?.readText) {
+      output.textContent = "아래 칸을 길게 눌러 붙여 넣어 주세요.";
+      return;
+    }
+    navigator.clipboard.readText().then(load, () => { output.textContent = "아래 칸을 길게 눌러 붙여 넣어 주세요."; });
+  }, "primary");
+  parent.append(paste, more("직접 붙여 넣기", input, actions(node("div"), button("불러오기", () => load(input.value)))), output);
+}
+
+function renderPlanCard() {
+  if (planReady()) return;
+  const section = card("내 중량표 불러오기", "notice-card");
+  const stale = personal && personal.r !== program.loads_rev;
+  section.append(node("p", stale ? "중량표가 새로 나왔어요. 슬랙 #헬스에 온 새 링크로 다시 불러와 주세요." :
+    "김계란이 정한 무게를 이 폰에 넣어요. 슬랙 #헬스에 온 링크를 열거나, 링크를 길게 눌러 복사한 뒤 아래 버튼을 누르세요."));
+  planControls(section);
+}
+
+function renderSettings() {
+  if (personalBuild() || !program.loads_rev) return;
+  const section = card(null, "settings");
+  const box = more("중량표");
+  box.append(node("p", personal?.r === program.loads_rev ?
+    "김계란 중량표(" + program.loads_rev.slice(0, 10) + ")를 쓰는 중이에요." : "아직 중량표가 없어요.", {className: "muted"}));
+  planControls(box);
+  section.append(box);
 }
 
 // Device check (V2/V3): ?probe sends an ~8 KB probe-*.json the Mac importer reports but never records.
@@ -769,29 +1016,29 @@ function renderProbe() {
     const label = seoulTime.format(sent).replace(":", "") + String(sent.getSeconds()).padStart(2, "0");
     const body = {probe: true, mode, sent_at: stamp(sent), pad: "0123456789abcdef".repeat(500)};
     const entry = {filename: "probe-" + mode + "-" + dayString(sent) + "T" + label + ".json", json: JSON.stringify(body)};
-    if (mode === "clipboard") {
-      navigator.clipboard?.writeText(entry.filename + "\n" + entry.json).then(() => handoff(entry, "clipboard"),
-        () => flash("복사에 실패했습니다."));
-    } else handoff(entry, "text");
+    if (mode === "clipboard") handoff(entry, "copy");
+    else handoff(entry, "text");
   };
   actions(section, button("시험 보내기 (텍스트)", () => send("text"), "primary"), button("시험 보내기 (클립보드)", () => send("clipboard")));
 }
 
-function routinePreview(routine) {
+function routinePreview(routine, day) {
   const list = node("ul", null, {className: "preview"});
   for (const options of routine.blocks) {
-    const block = makeBlock(options, options[0]);
-    const target = targetFor(block, 0, null);
-    const load = needsInput(block, target) ? "첫 입력 필요" : weightText(target.kg, block.bodyweight);
-    list.append(node("li", block.label + " " + block.sets.length + "×" + target.reps + " · " + load));
+    const ex = program.exercises[options[0]];
+    const target = progressTarget(options[0], day, null);
+    const load = ex.bodyweight ? weightText(target.kg, true) : target.kg === null ? "무게 미정" : target.kg + "kg";
+    const item = node("li", null);
+    item.append(node("span", ex.label, {className: "name"}),
+      node("span", ex.sets + "×" + target.reps + " · " + load + (target.source === "progress" ? " ↑" : ""), {className: "dose"}));
+    list.append(item);
   }
   return list;
 }
 
-function programWeek(day) {
+function programPhase(day) {
   if (!program.start || !program.end || day < program.start || day > program.end) return "";
-  const days = Math.round((Date.parse(day) - Date.parse(program.start)) / 86400000);
-  return program.weeks + "주 프로그램 " + (Math.floor(days / 7) + 1) + "주차";
+  return program.weeks + "주 프로그램 · " + programWeek(day) + "주차";
 }
 
 function render() {
@@ -800,51 +1047,59 @@ function render() {
   if (!readable) return;
   seenDate = dayString();
   const day = todayCard(seenDate);
-  week.textContent = "이번 주 근력 " + day.count + "/" + program.weekly_target;
+  week.textContent = "이번 주 " + day.count + "/" + program.weekly_target;
   const draft = state.draft;
   if (draft) {
     const {record} = draft;
     const title = record.kind === "run" ? "러닝" : routineLabel(record.routine);
     const startTime = seoulTime.format(new Date(record.started_at));
     if (restingDraft || (record.date !== seenDate && activeDraftOnDay !== seenDate)) {
-      const section = card("이어서 (" + startTime + " 시작)");
-      section.append(node("p", record.date + " · " + title));
+      const section = card("하던 운동 (" + startTime + " 시작)");
+      section.append(node("p", prettyDay(record.date) + " · " + title));
       actions(section, button("이어서", () => {
         restingDraft = false;
         activeDraftOnDay = seenDate;
         render();
-      }, "primary"), button("끝내기", finishSheet), button("초안 폐기", safeDiscard, "danger"));
+      }, "primary"), button("끝내기", finishSheet), button("기록 버리기", safeDiscard, "quiet"));
+      renderCleanup();
+      renderPending();
       renderHistory();
       return;
     }
-    const section = card(title);
-    section.append(node("p", record.date + " · " + startTime + " 시작", {className: "muted time"}));
-    if (record.status === "completion_only") section.append(node("p", "근력운동 완료만 기록"));
+    const section = card(title, "title-card");
+    section.append(node("p", prettyDay(record.date) + " · " + startTime + " 시작", {className: "muted time"}));
+    if (record.status === "completion_only") section.append(node("p", "오늘 운동했음만 기록해요"));
     if (record.kind === "strength" && record.status !== "completion_only") renderRest();
     record.blocks.forEach(renderBlock);
     renderRun(draft);
-    const bottom = card(null);
+    const bottom = card(null, "bottom");
     actions(bottom, button("끝내기", finishSheet, "primary"), button("나중에 이어서", () => {
       restingDraft = true;
       clearUndo();
       render();
-    }), button("초안 폐기", safeDiscard, "danger"));
+    }), button("기록 버리기", safeDiscard, "quiet"));
     return;
   }
-  const title = day.rest ? "휴식일" : day.makeup ? "금요일 보충 · " + day.routine.label :
-    day.planned ? "오늘의 루틴 · " + day.routine.label : "다음 루틴 · " + day.routine.label;
-  const section = card(title);
-  const phase = programWeek(seenDate);
+  renderCleanup();
+  renderPlanCard();
+  const title = day.rest ? "쉬는 날" : day.makeup ? "금요일 보충 · " + day.routine.label :
+    day.planned ? "오늘의 운동 · " + day.routine.label : "다음 운동 · " + day.routine.label;
+  const section = card(title, "today");
+  const phase = programPhase(seenDate);
   if (phase) section.append(node("p", phase, {className: "muted"}));
-  if (!day.rest) {
-    section.append(routinePreview(day.routine));
+  if (day.rest) {
+    section.append(node("p", "금요일에 운동했으니 오늘은 쉬어요.", {className: "muted"}));
+  } else {
+    section.append(routinePreview(day.routine, seenDate));
     section.append(button(day.routine.label + " 시작", () => start("strength"), "primary full"));
-    const options = [button("근력운동 완료만 체크", () => start("check"))];
+    const options = [button("운동 완료만 기록", () => start("check"))];
     if (!day.makeup) options.push(button("러닝만 " + program.run_minutes.standalone + "분", () => start("run")));
     actions(section, ...options);
   }
+  renderPending();
   renderProbe();
   renderHistory();
+  renderSettings();
 }
 
 function storageChanged() {
@@ -852,11 +1107,15 @@ function storageChanged() {
   clearUndo();
   if (sheet.open) sheet.close();
   render();
-  showError("다른 화면에서 기록이 바뀌었습니다. 이 화면을 다시 열어 최신 기록을 불러오세요.");
+  showError("다른 창에서 기록이 바뀌었어요. 앱을 닫았다가 다시 열어 주세요.");
 }
 
 window.addEventListener("storage", event => {
   if (event.key === storageKey || event.key === null) storageChanged();
+  else if (event.key === planKey) {
+    personal = readPlan();
+    render();
+  }
 });
 let registration = null;
 document.addEventListener("visibilitychange", () => {
@@ -870,7 +1129,7 @@ setInterval(paintRest, 250);
 function offerUpdate(worker) {
   if (document.querySelector("#update")) return;
   const bar = node("div", null, {id: "update", role: "status"});
-  bar.append(node("span", "새 버전이 준비됐습니다. 기록은 기기에 저장돼 있습니다."), button("적용", () => {
+  bar.append(node("span", "새 버전이 있어요. 기록은 그대로 남아요."), button("적용", () => {
     updating = true;
     worker.postMessage("skipWaiting");
   }, "primary"));
@@ -891,6 +1150,14 @@ if ("serviceWorker" in navigator) {
         if (worker.state === "installed" && navigator.serviceWorker.controller) offerUpdate(worker);
       });
     });
-  }).catch(() => flash("오프라인 준비에 실패했습니다. 연결 상태를 확인하세요."));
+  }).catch(() => flash("오프라인 준비를 못 했어요. 인터넷 연결을 확인해 주세요."));
 }
+// Opening the link while the app is already open only changes the fragment, without a reload.
+window.addEventListener("hashchange", () => {
+  if (!String(location.hash).includes("plan=")) return;
+  importFromHash();
+  render();
+});
+personal = readPlan();
+importFromHash();
 render();
