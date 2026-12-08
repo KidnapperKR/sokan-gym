@@ -255,7 +255,7 @@ function todayCard(day) {
   const used = new Set(done.map(r => r.routine));
   const routine = program.routines.find(r => !used.has(r.id)) || program.routines[done.length % program.routines.length];
   let makeup = null;
-  let rest = override?.rest_days?.includes(weekday) ?? false;
+  let rest = (override?.rest_days?.includes(weekday) ?? false) || (weekday === program.makeup.on && program.makeup.enabled === false);
   if (!rest && weekday === program.makeup.on) {
     const target = dayShift(day, program.makeup.from - weekday);
     if (days.includes(program.makeup.from) && done.length < weeklyTarget &&
