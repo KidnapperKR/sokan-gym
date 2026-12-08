@@ -244,6 +244,9 @@ function liveRecords() {
 function todayCard(day) {
   const weekday = new Date(day + "T12:00:00Z").getUTCDay() || 7;
   const monday = dayShift(day, 1 - weekday);
+  const override = program.week_overrides?.[monday];
+  const days = override?.days ?? program.days;
+  const weeklyTarget = override?.days?.length ?? program.weekly_target;
   const inWeek = r => r.date >= monday && r.date <= day;
   const prior = (program.prior_sessions || []).filter(inWeek)
     .map(p => ({date: p.date, routine: p.routine, kind: "strength", status: "completion_only", blocks: [], makeup_for: null}));
@@ -252,14 +255,14 @@ function todayCard(day) {
   const used = new Set(done.map(r => r.routine));
   const routine = program.routines.find(r => !used.has(r.id)) || program.routines[done.length % program.routines.length];
   let makeup = null;
-  let rest = false;
-  if (weekday === program.makeup.on) {
+  let rest = override?.rest_days?.includes(weekday) ?? false;
+  if (!rest && weekday === program.makeup.on) {
     const target = dayShift(day, program.makeup.from - weekday);
-    if (program.days.includes(program.makeup.from) && done.length < program.weekly_target &&
+    if (days.includes(program.makeup.from) && done.length < weeklyTarget &&
       !done.some(r => r.date === target) && !records.some(r => r.makeup_for === target)) makeup = target;
     rest = !makeup;
   }
-  return {routine, makeup, rest, planned: program.days.includes(weekday), count: done.length};
+  return {routine, makeup, rest, planned: days.includes(weekday), count: done.length, weeklyTarget};
 }
 
 function routineLabel(id) {
@@ -1146,7 +1149,7 @@ function render() {
   if (!readable) return;
   seenDate = dayString();
   const day = todayCard(seenDate);
-  week.textContent = "이번 주 " + day.count + "/" + program.weekly_target;
+  week.textContent = "이번 주 " + day.count + "/" + day.weeklyTarget;
   const draft = state.draft;
   if (draft) {
     const {record} = draft;
