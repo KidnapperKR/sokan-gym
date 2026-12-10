@@ -4,7 +4,7 @@ const program = globalThis.GYM_PROGRAM;
 const storageKey = "sokan.gym.web.v1";
 const coachKey = "sokan.gym.coach.v1";
 const schema = "sokan.gym.v2";
-const appRev = "0.5.0";
+const appRev = "0.6.0";
 const restSeconds = program.rest_seconds || 90;
 const app = document.querySelector("#app");
 const sheet = document.querySelector("#sheet");
@@ -239,6 +239,20 @@ function isTest(record) {
 
 function liveRecords() {
   return Object.values(state.recent).filter(r => r.status !== "void" && !isTest(r));
+}
+
+function exerciseHistory(id, exclude = null) {
+  return liveRecords().filter(r => r.session_id !== exclude).sort((a, b) => Date.parse(b.started_at) - Date.parse(a.started_at))
+    .flatMap(r => r.blocks.filter(b => b.exercise === id && b.sets?.some(performed)).map(b => ({date: r.date, block: b})));
+}
+
+function restFor(id) { return state.rest_settings?.[id] || restSeconds; }
+
+function toggleFavorite(block) {
+  const favorites = {...(state.favorites || {})};
+  if (favorites[block.exercise]) delete favorites[block.exercise];
+  else favorites[block.exercise] = {exercise: block.exercise, label: block.label, bodyweight: Boolean(block.bodyweight)};
+  if (commit({...state, favorites})) render();
 }
 
 function todayCard(day) {
@@ -523,9 +537,11 @@ function paintRest() {
     restView.time = node("p", "", {className: "rest-time", role: "timer"});
     restView.status = node("p", "", {className: "muted rest-status"});
     section.replaceChildren(restView.time, restView.status);
-    const full = "다시 " + clock(restSeconds * 1000);
+    const full = "다시 " + clock((rest?.seconds || restSeconds) * 1000);
     if (phase === "idle") actions(section, button("휴식 " + clock(restSeconds * 1000) + " 시작", () => setRest(restSeconds), "primary"));
-    else if (phase === "running") actions(section, button("정지", () => setRest(0)), button(full, () => setRest(restSeconds), "primary"));
+    else if (phase === "running") actions(section, button("+30초", () => {
+      if (editDraft(draft => { draft.rest.ends += 30000; draft.rest.seconds += 30; }, false)) paintRest();
+    }), button("정지", () => setRest(0)), button(full, () => setRest(rest.seconds), "primary"));
     else actions(section, button(full, () => setRest(restSeconds), "primary"), button("닫기", () => setRest(0)));
     section.dataset.phase = phase;
   }
@@ -605,7 +621,8 @@ function setResult(blockIndex, setIndex, result) {
     item.state = result.state;
     item.done = result.done;
     item.planned = plannedFrom(result.target, block.bodyweight);
-    draft.rest = {ends: Date.now() + restSeconds * 1000, seconds: restSeconds};
+    const seconds = restFor(block.exercise);
+    draft.rest = {ends: Date.now() + seconds * 1000, seconds};
   })) return false;
   flash(!result ? "체크를 풀었어요" : result.state === "failed" ?
     (result.done.reps === 0 ? "0회로 저장 · 휴식 시작" : result.done.reps + "회만 함으로 저장 · 휴식 시작") :
@@ -709,6 +726,25 @@ function renderBlock(block, i) {
   const figure = bodyFigure(ex, "both");
   if (figure) head.append(figure);
   section.append(head);
+  const history = exerciseHistory(block.exercise, record.session_id);
+  if (history.length) {
+    const previous = history[0];
+    const entries = previous.block.sets.filter(s => s.state !== "skipped").map(s => setText(s.done, block.bodyweight) + (s.state === "failed" ? " (실패)" : ""));
+    section.append(node("p", "지난번 " + previous.date + " · " + entries.join(" / "), {className: "muted"}));
+  }
+  const controls = node("div", null, {className: "actions"});
+  controls.append(button(state.favorites?.[block.exercise] ? "★ 즐겨찾기 해제" : "☆ 즐겨찾기", () => toggleFavorite(block)));
+  const restSelect = node("select", null);
+  for (const seconds of [30, 60, 90, 120, 150, 180, 240, 300]) {
+    restSelect.append(node("option", "휴식 " + clock(seconds * 1000), {value: String(seconds), selected: restFor(block.exercise) === seconds}));
+  }
+  restSelect.setAttribute("aria-label", block.label + " 휴식 시간");
+  restSelect.addEventListener("change", () => {
+    const seconds = Number(restSelect.value);
+    if ([30, 60, 90, 120, 150, 180, 240, 300].includes(seconds)) commit({...state, rest_settings: {...(state.rest_settings || {}), [block.exercise]: seconds}});
+  });
+  controls.append(restSelect);
+  section.append(controls);
   if (block.added) section.append(button("추가한 운동 삭제", () => {
     if (block.sets.some(s => s.done) && !confirm("이 운동에 기록한 세트도 함께 삭제할까요?")) return;
     clearUndo();
@@ -794,8 +830,11 @@ function addExerciseSheet() {
   const select = node("select", null);
   select.append(node("option", "운동을 선택해 주세요", {value: ""}));
   const used = new Set(record.blocks.map(b => b.exercise));
+  for (const favorite of Object.values(state.favorites || {})) {
+    if (!used.has(favorite.exercise)) select.append(node("option", "★ " + favorite.label, {value: favorite.exercise}));
+  }
   for (const [id, ex] of Object.entries(program.exercises).sort((a, b) => a[1].label.localeCompare(b[1].label, "ko"))) {
-    if (!used.has(id)) select.append(node("option", ex.label, {value: id}));
+    if (!used.has(id) && !state.favorites?.[id]) select.append(node("option", ex.label, {value: id}));
   }
   select.append(node("option", "직접 입력", {value: "custom"}));
   const name = node("input", null, {type: "text", maxLength: 60, placeholder: "예: 케이블 로우"});
@@ -808,11 +847,15 @@ function addExerciseSheet() {
       output.textContent = "운동을 선택하거나 직접 입력할 이름을 적어 주세요.";
       return;
     }
-    if (id !== "custom" && (!program.exercises[id] || used.has(id))) return;
+    if (id !== "custom" && ((!program.exercises[id] && !state.favorites?.[id]) || used.has(id))) return;
+    const saved = state.favorites?.[id];
     const block = id === "custom" ? {
       exercise: "custom_" + crypto.randomUUID().replaceAll("-", ""), label, options: [], bodyweight: false,
       sets: [{n: 1, planned: {kg: null, reps: 10}, state: "skipped", done: null}]
-    } : makeBlock([id], id, record.date, record.session_id);
+    } : program.exercises[id] ? makeBlock([id], id, record.date, record.session_id) : {
+      exercise: id, label: saved.label, options: [], bodyweight: saved.bodyweight,
+      sets: [{n: 1, planned: {kg: null, reps: 10}, state: "skipped", done: null}]
+    };
     block.added = true;
     clearUndo();
     if (editDraft(draft => { draft.record.blocks.push(block); })) sheet.close();
@@ -957,6 +1000,12 @@ function finishSheet() {
   sheet.append(node("p", summary, {className: "summary"}));
   if (record.kind === "strength" && run.enabled) sheet.append(node("p", runSummary(run), {className: "muted"}));
   sheet.append(field("메모 (선택)", note));
+  const feeling = node("select", null);
+  for (const value of ["", "여유 있었음", "적당함", "힘들었음"]) {
+    feeling.append(node("option", value || "선택 안 함", {value, selected: (record.feeling || "") === value}));
+  }
+  feeling.addEventListener("change", () => { editDraft(draft => { draft.record.feeling = feeling.value; }, false); });
+  sheet.append(field("오늘 운동 난이도 (선택)", feeling));
   const output = node("output", null);
   sheet.append(output);
   function save(mode) {
@@ -987,7 +1036,7 @@ function finishSheet() {
     }
     const earliest = Date.parse(record.submitted_at || record.ended_at || record.started_at);
     const time = stamp(new Date(Math.max(Date.now(), earliest)));
-    const entry = queueRecord({...record, schema, note: note.value, blocks, ended_at: record.ended_at || time, submitted_at: time});
+    const entry = queueRecord({...record, schema, feeling: feeling.value, note: note.value, blocks, ended_at: record.ended_at || time, submitted_at: time});
     if (entry) handoff(entry, mode);
   }
   actions(sheet, button("저장하고 Mac으로 보내기", () => save("text"), "primary"), button("돌아가기", () => sheet.close()));
@@ -1066,7 +1115,46 @@ function recordSummary(record) {
   const sets = record.blocks.flatMap(block => block.sets || []);
   const done = sets.filter(set => set.state === "done").length;
   const failed = sets.filter(set => set.state === "failed").length;
-  return "완료 " + done + "세트" + (failed ? " · 실패 " + failed : "");
+  return "완료 " + done + "세트" + (failed ? " · 실패 " + failed : "") + (record.feeling ? " · " + record.feeling : "");
+}
+
+function renderProgress() {
+  const records = liveRecords().filter(r => r.kind === "strength");
+  const exercises = new Map();
+  for (const record of records) for (const block of record.blocks) {
+    if (block.sets?.some(performed)) exercises.set(block.exercise, block.label);
+  }
+  if (!exercises.size) return;
+  const section = card(null, "history");
+  const panel = more("운동별 성장 보기");
+  panel.append(node("p", "이 폰에 저장된 기록 기준이에요. 막대는 세트 중 가장 높은 무게, 맨몸 운동은 최다 횟수예요.", {className: "muted"}));
+  const select = node("select", null);
+  for (const [id, label] of [...exercises].sort((a, b) => a[1].localeCompare(b[1], "ko"))) select.append(node("option", label, {value: id}));
+  const chart = node("div", null, {className: "progress-chart"});
+  function draw() {
+    const id = select.value || exercises.keys().next().value;
+    const bodyweight = Boolean(program.exercises[id]?.bodyweight);
+    const history = exerciseHistory(id).slice(0, 12).reverse();
+    const values = history.map(({block}) => {
+      const sets = block.sets.filter(performed);
+      const loads = sets.map(s => loadOf(s.done, bodyweight)).filter(n => n !== null);
+      return bodyweight ? Math.max(...sets.map(s => s.done.reps)) : Math.max(0, ...loads);
+    });
+    const max = Math.max(1, ...values);
+    chart.replaceChildren();
+    history.forEach(({date, block}, index) => {
+      const sets = block.sets.filter(performed);
+      const line = node("div", null, {className: "progress-row"});
+      const bar = node("div", null, {className: "progress-bar"});
+      bar.style.width = (values[index] / max * 100) + "%";
+      line.append(node("strong", date), node("span", sets.map(s => setText(s.done, bodyweight)).join(" / ")), bar);
+      chart.append(line);
+    });
+  }
+  select.addEventListener("change", draw);
+  panel.append(field("운동 선택", select), chart);
+  section.append(panel);
+  draw();
 }
 
 function recordTitle(record) {
@@ -1258,6 +1346,7 @@ function render() {
   renderPending();
   renderProbe();
   renderHistory();
+  renderProgress();
   renderCoach();
 }
 

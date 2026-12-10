@@ -119,6 +119,9 @@ details.more > summary { font-weight: 500; font-size: .9rem; color: var(--muted)
 .entry { padding-block: .8rem; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
 .entry p { margin-bottom: .15rem; }
 .entry-title { font-weight: 650; }
+.progress-row { display: grid; gap: .2rem; padding: .6rem 0; border-top: 1px solid var(--line); font-size: .88rem; overflow-wrap: anywhere; }
+.progress-bar { height: .45rem; border-radius: 1rem; background: var(--ink); min-width: .15rem; }
+@media (max-width: 390px) { .rest .actions { flex-wrap: wrap; justify-content: end; } .rest .actions button { min-height: 40px; padding: .4rem; } }
 
 /* Toasts, dialogs, update bar */
 #notice, #error { position: fixed; bottom: max(.75rem, env(safe-area-inset-bottom)); left: 50%; transform: translateX(-50%); z-index: 2; width: min(34rem, calc(100% - 1.5rem)); padding: .75rem .9rem; border-radius: 14px; background: var(--ink); color: var(--paper); box-shadow: 0 6px 24px #0003; display: flex; align-items: center; gap: .6rem; }
