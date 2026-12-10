@@ -313,6 +313,7 @@ function firstRx(ex) {
 // more than 2, else fewer reps (rep-driven) or a lighter weight (two steps when more than 35% short).
 function coachStep(ex, rx, block) {
   const bodyweight = Boolean(ex.bodyweight);
+  block = {...block, sets: block.sets.filter(s => !s.extra)};
   const tried = block.sets.filter(s => s.state === "done" || s.state === "failed");
   if (!tried.length) return rx;
   const targetReps = lowerReps(block.sets[0].planned.reps);
@@ -746,6 +747,7 @@ function renderBlock(block, i) {
       main = item.n + "세트 · " + goal;
       hint = (target.source ? sourceText[target.source] : "맨몸") + (target.range ? " · " + rangeText(target.range) : "");
     }
+    if (item.extra) main = "추가 " + main;
     const details = button(main, () => setEditor(i, j, item.state === "failed" ? "fail" : "done"), "set-main");
     details.append(node("small", hint));
     const recorded = item.state !== "skipped";
@@ -765,6 +767,20 @@ function renderBlock(block, i) {
     row.append(details, check, fail);
     section.append(row);
   });
+  section.append(button("+ 추가 세트", () => {
+    clearUndo();
+    editDraft(draft => {
+      const b = draft.record.blocks[i];
+      const target = targetFor(b, b.sets.length - 1, draft.record);
+      b.sets.push({n: b.sets.length + 1, planned: plannedFrom(target, b.bodyweight), state: "skipped", done: null, extra: true});
+    });
+  }));
+  if (block.sets.at(-1)?.extra) section.append(button("마지막 추가 세트 삭제", () => {
+    const last = block.sets.at(-1);
+    if (last.state !== "skipped" && !confirm("기록한 추가 세트를 삭제할까요?")) return;
+    clearUndo();
+    editDraft(draft => { draft.record.blocks[i].sets.pop(); });
+  }));
 }
 
 // Pace is typed as m:ss (or m.ss on the numeric keypad) per km.
@@ -923,6 +939,7 @@ function finishSheet() {
       exercise: block.exercise, label: block.label,
       sets: block.sets.map((set, j) => ({
         n: set.n, state: set.state, done: set.done,
+        ...(set.extra ? {extra: true} : {}),
         planned: set.state === "skipped" ? plannedFrom(targetFor(block, j, record), block.bodyweight) : set.planned
       }))
     }));
