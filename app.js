@@ -687,10 +687,11 @@ function setEditor(i, j, mode = "done") {
     stepper(failing ? "실제로 한 횟수" : "횟수", reps, failing ? Math.max(target.reps - 1, 0) : target.reps));
   if (failing) {
     sheet.append(node("p", "실제로 한 횟수를 넣어요. 한 번도 못 들었으면 0회.", {className: "muted"}));
+    if (item.extra) sheet.append(node("p", "추가 세트는 목표보다 많이 해도 기록할 수 있어요. 목표 이상이면 완료로 저장돼요.", {className: "muted"}));
     actions(sheet, button("0회 (한 번도 못 함)", () => { reps.value = "0"; }));
   }
   sheet.append(output);
-  actions(sheet, button(failing ? "실패로 저장" : "저장", () => {
+  actions(sheet, button(failing ? (item.extra ? "기록 저장" : "실패로 저장") : "저장", () => {
     const kgValue = kg.value === "" && !kg.validity.badInput ? null : kg.valueAsNumber;
     const count = reps.valueAsNumber;
     if (!reps.checkValidity() || reps.value === "" || !Number.isInteger(count) || count < 0 || (kgValue !== null &&
@@ -698,13 +699,13 @@ function setEditor(i, j, mode = "done") {
       output.textContent = "무게는 0 이상, 횟수는 0 이상의 정수로 넣어 주세요.";
       return;
     }
-    if (failing && count >= target.reps) {
+    if (failing && !item.extra && count >= target.reps) {
       output.textContent = "목표 " + target.reps + "회를 다 했다면 ✓ 체크로 저장해 주세요.";
       return;
     }
     const done = {kg: block.bodyweight ? null : kgValue, reps: count};
     if (block.bodyweight && kgValue !== null) done.added_kg = kgValue;
-    const result = {state: failing || count === 0 ? "failed" : "done", done, target};
+    const result = {state: count === 0 || (failing && (!item.extra || count < target.reps)) ? "failed" : "done", done, target};
     if (setResult(i, j, result)) sheet.close();
   }, "primary"), button("닫기", () => sheet.close()));
 }
