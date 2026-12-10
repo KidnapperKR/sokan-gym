@@ -4,7 +4,7 @@ const program = globalThis.GYM_PROGRAM;
 const storageKey = "sokan.gym.web.v1";
 const coachKey = "sokan.gym.coach.v1";
 const schema = "sokan.gym.v2";
-const appRev = "0.6.1";
+const appRev = "0.7.0";
 const restSeconds = program.rest_seconds || 90;
 const app = document.querySelector("#app");
 const sheet = document.querySelector("#sheet");
@@ -613,6 +613,8 @@ function setResult(blockIndex, setIndex, result) {
   if (!editDraft(draft => {
     const block = draft.record.blocks[blockIndex];
     const item = block.sets[setIndex];
+    (draft.record.events ||= []).push({at: stamp(new Date()), exercise: block.exercise, label: block.label,
+      set: item.n, action: result ? result.state : "cleared", ...(result ? {done: result.done} : {})});
     if (!result) {
       item.state = "skipped";
       item.done = null;
@@ -631,6 +633,8 @@ function setResult(blockIndex, setIndex, result) {
     if (editDraft(draft => {
       draft.record.blocks[blockIndex].sets[setIndex] = previous;
       draft.rest = previousRest;
+      (draft.record.events ||= []).push({at: stamp(new Date()), exercise: draft.record.blocks[blockIndex].exercise,
+        label: draft.record.blocks[blockIndex].label, set: previous.n, action: "undo"});
     })) clearUndo();
   }));
   return true;
@@ -1057,7 +1061,9 @@ function finishSheet() {
     }
     const earliest = Date.parse(record.submitted_at || record.ended_at || record.started_at);
     const time = stamp(new Date(Math.max(Date.now(), earliest)));
-    const entry = queueRecord({...record, schema, feeling: feeling.value, note: note.value, blocks, ended_at: record.ended_at || time, submitted_at: time});
+    const exercise_settings = Object.fromEntries(["rest_settings", "favorites", "custom_exercises", "exercise_notes"].map(k => [k, state[k] || {}]));
+    const entry = queueRecord({...record, schema, feeling: feeling.value, note: note.value, blocks, exercise_settings,
+      ended_at: record.ended_at || time, submitted_at: time});
     if (entry) handoff(entry, mode);
   }
   actions(sheet, button("저장하고 Mac으로 보내기", () => save("text"), "primary"), button("돌아가기", () => sheet.close()));
@@ -1176,6 +1182,37 @@ function renderProgress() {
   panel.append(field("운동 선택", select), chart);
   section.append(panel);
   draw();
+}
+
+function renderPrivateSync() {
+  const section = card(null, "settings");
+  const panel = more("다른 기기의 운동 기록 가져오기");
+  panel.append(node("p", "파일 앱의 iCloud Drive → 단축어 → SOKAN-gym → SOKAN-동기화에서 운동-백업.json을 선택하세요. 이 기기의 기존 설정은 유지하고 없는 설정과 최신 기록을 가져옵니다.", {className: "muted"}));
+  const input = node("input", null, {type: "file", accept: ".json,application/json"});
+  const output = node("output", null);
+  input.addEventListener("change", async () => {
+    try {
+      const file = input.files?.[0];
+      if (!file || file.size > 10 * 1024 * 1024) throw new Error("파일을 확인해 주세요.");
+      const backup = JSON.parse(await file.text());
+      if (backup.schema !== "sokan.gym.backup.v1" || !Array.isArray(backup.records) || !backup.settings || typeof backup.settings !== "object") throw new Error("운동 백업 파일이 아니에요.");
+      const next = {...state, recent: {...state.recent}};
+      let count = 0;
+      for (const r of backup.records) {
+        if (!r || typeof r.session_id !== "string" || !Number.isInteger(r.rev) || !Array.isArray(r.blocks) || typeof r.started_at !== "string") continue;
+        const old = next.recent[r.session_id];
+        if (!old || old.rev < r.rev) { next.recent[r.session_id] = r; count++; }
+      }
+      for (const key of ["rest_settings", "favorites", "custom_exercises", "exercise_notes"]) {
+        const remote = backup.settings[key];
+        next[key] = {...(remote && typeof remote === "object" && !Array.isArray(remote) ? remote : {}), ...(state[key] || {})};
+      }
+      if (!commit(next)) return;
+      output.textContent = "기록 " + count + "개와 없는 설정을 가져왔어요.";
+    } catch (error) { output.textContent = "가져오지 못했어요. iCloud의 운동 백업 파일을 확인해 주세요."; }
+  });
+  panel.append(field("운동 백업 파일", input), output);
+  section.append(panel);
 }
 
 function recordTitle(record) {
@@ -1368,6 +1405,7 @@ function render() {
   renderProbe();
   renderHistory();
   renderProgress();
+  renderPrivateSync();
   renderCoach();
 }
 
