@@ -709,6 +709,11 @@ function renderBlock(block, i) {
   const figure = bodyFigure(ex, "both");
   if (figure) head.append(figure);
   section.append(head);
+  if (block.added) section.append(button("추가한 운동 삭제", () => {
+    if (block.sets.some(s => s.done) && !confirm("이 운동에 기록한 세트도 함께 삭제할까요?")) return;
+    clearUndo();
+    editDraft(draft => { draft.record.blocks.splice(i, 1); });
+  }, "quiet"));
   const options = block.options.filter(id => id === block.exercise || program.exercises[id]);
   if (options.length > 1) {
     const select = node("select", null);
@@ -781,6 +786,37 @@ function renderBlock(block, i) {
     clearUndo();
     editDraft(draft => { draft.record.blocks[i].sets.pop(); });
   }));
+}
+
+function addExerciseSheet() {
+  const record = state.draft.record;
+  openSheet("운동 추가");
+  const select = node("select", null);
+  select.append(node("option", "운동을 선택해 주세요", {value: ""}));
+  const used = new Set(record.blocks.map(b => b.exercise));
+  for (const [id, ex] of Object.entries(program.exercises).sort((a, b) => a[1].label.localeCompare(b[1].label, "ko"))) {
+    if (!used.has(id)) select.append(node("option", ex.label, {value: id}));
+  }
+  select.append(node("option", "직접 입력", {value: "custom"}));
+  const name = node("input", null, {type: "text", maxLength: 60, placeholder: "예: 케이블 로우"});
+  const output = node("output", null);
+  sheet.append(field("운동 선택", select), field("직접 입력할 운동 이름", name), output);
+  actions(sheet, button("운동 추가하기", () => {
+    const id = select.value;
+    const label = name.value.trim();
+    if (!id || (id === "custom" && !label)) {
+      output.textContent = "운동을 선택하거나 직접 입력할 이름을 적어 주세요.";
+      return;
+    }
+    if (id !== "custom" && (!program.exercises[id] || used.has(id))) return;
+    const block = id === "custom" ? {
+      exercise: "custom_" + crypto.randomUUID().replaceAll("-", ""), label, options: [], bodyweight: false,
+      sets: [{n: 1, planned: {kg: null, reps: 10}, state: "skipped", done: null}]
+    } : makeBlock([id], id, record.date, record.session_id);
+    block.added = true;
+    clearUndo();
+    if (editDraft(draft => { draft.record.blocks.push(block); })) sheet.close();
+  }, "primary"), button("닫기", () => sheet.close()));
 }
 
 // Pace is typed as m:ss (or m.ss on the numeric keypad) per km.
@@ -937,6 +973,7 @@ function finishSheet() {
     }
     const blocks = record.blocks.map(block => ({
       exercise: block.exercise, label: block.label,
+      ...(block.added ? {added: true} : {}),
       sets: block.sets.map((set, j) => ({
         n: set.n, state: set.state, done: set.done,
         ...(set.extra ? {extra: true} : {}),
@@ -1190,6 +1227,10 @@ function render() {
     if (record.status === "completion_only") section.append(node("p", "오늘 운동했음만 기록해요"));
     if (record.kind === "strength" && record.status !== "completion_only") renderRest();
     record.blocks.forEach(renderBlock);
+    if (record.kind === "strength" && record.status !== "completion_only") {
+      const add = card(null);
+      add.append(button("+ 다른 운동 추가", addExerciseSheet, "full"));
+    }
     renderRun(draft);
     const bottom = card(null, "bottom");
     actions(bottom, button("끝내기", finishSheet, "primary"), button("나중에 이어서", () => {
