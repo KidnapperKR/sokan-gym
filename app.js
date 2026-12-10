@@ -4,7 +4,7 @@ const program = globalThis.GYM_PROGRAM;
 const storageKey = "sokan.gym.web.v1";
 const coachKey = "sokan.gym.coach.v1";
 const schema = "sokan.gym.v2";
-const appRev = "0.6.0";
+const appRev = "0.6.1";
 const restSeconds = program.rest_seconds || 90;
 const app = document.querySelector("#app");
 const sheet = document.querySelector("#sheet");
@@ -745,6 +745,16 @@ function renderBlock(block, i) {
   });
   controls.append(restSelect);
   section.append(controls);
+  const exerciseNote = node("textarea", null, {value: state.exercise_notes?.[block.exercise] || "", rows: 2, maxLength: 1000,
+    placeholder: "예: 손잡이 3칸, 어깨에 힘 빼기"});
+  exerciseNote.setAttribute("aria-label", block.label + " 특이사항");
+  exerciseNote.addEventListener("input", () => {
+    const notes = {...(state.exercise_notes || {})};
+    if (exerciseNote.value) notes[block.exercise] = exerciseNote.value;
+    else delete notes[block.exercise];
+    commit({...state, exercise_notes: notes});
+  });
+  section.append(field("종목 특이사항 · 자동 저장", exerciseNote));
   if (block.added) section.append(button("추가한 운동 삭제", () => {
     if (block.sets.some(s => s.done) && !confirm("이 운동에 기록한 세트도 함께 삭제할까요?")) return;
     clearUndo();
@@ -833,6 +843,9 @@ function addExerciseSheet() {
   for (const favorite of Object.values(state.favorites || {})) {
     if (!used.has(favorite.exercise)) select.append(node("option", "★ " + favorite.label, {value: favorite.exercise}));
   }
+  for (const custom of Object.values(state.custom_exercises || {})) {
+    if (!used.has(custom.exercise) && !state.favorites?.[custom.exercise]) select.append(node("option", custom.label, {value: custom.exercise}));
+  }
   for (const [id, ex] of Object.entries(program.exercises).sort((a, b) => a[1].label.localeCompare(b[1].label, "ko"))) {
     if (!used.has(id) && !state.favorites?.[id]) select.append(node("option", ex.label, {value: id}));
   }
@@ -847,8 +860,8 @@ function addExerciseSheet() {
       output.textContent = "운동을 선택하거나 직접 입력할 이름을 적어 주세요.";
       return;
     }
-    if (id !== "custom" && ((!program.exercises[id] && !state.favorites?.[id]) || used.has(id))) return;
-    const saved = state.favorites?.[id];
+    if (id !== "custom" && ((!program.exercises[id] && !state.favorites?.[id] && !state.custom_exercises?.[id]) || used.has(id))) return;
+    const saved = state.favorites?.[id] || state.custom_exercises?.[id];
     const block = id === "custom" ? {
       exercise: "custom_" + crypto.randomUUID().replaceAll("-", ""), label, options: [], bodyweight: false,
       sets: [{n: 1, planned: {kg: null, reps: 10}, state: "skipped", done: null}]
@@ -856,9 +869,17 @@ function addExerciseSheet() {
       exercise: id, label: saved.label, options: [], bodyweight: saved.bodyweight,
       sets: [{n: 1, planned: {kg: null, reps: 10}, state: "skipped", done: null}]
     };
+    if (id !== "custom" && !program.exercises[id]) {
+      const last = exerciseHistory(id, record.session_id)[0]?.block.sets.filter(performed).at(-1)?.done;
+      if (last) block.sets[0].planned = plannedFrom({kg: loadOf(last, block.bodyweight), reps: last.reps, source: "history"}, block.bodyweight);
+    }
     block.added = true;
     clearUndo();
-    if (editDraft(draft => { draft.record.blocks.push(block); })) sheet.close();
+    const draft = structuredClone(state.draft);
+    draft.record.blocks.push(block);
+    const customExercises = {...(state.custom_exercises || {})};
+    if (!program.exercises[block.exercise]) customExercises[block.exercise] = {exercise: block.exercise, label: block.label, bodyweight: block.bodyweight};
+    if (commit({...state, draft, custom_exercises: customExercises})) { sheet.close(); render(); }
   }, "primary"), button("닫기", () => sheet.close()));
 }
 
