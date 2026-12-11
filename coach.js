@@ -165,6 +165,17 @@ function dayGap(rx, day, policy) {
 
 function replay(program, records, seed, through) {
   const rx = {...(seed || firstAll(program))};
+  // A deliberate program change starts on its effective date; historical records
+  // must still be interpreted against the prescription in force at that time.
+  const changes = seed ? [] : (program.set_changes || []).slice().sort((a, b) => a.date.localeCompare(b.date));
+  for (const change of changes) if (rx[change.exercise]) rx[change.exercise] = {...rx[change.exercise], sets: change.from};
+  let changeIndex = 0;
+  function applyChanges(day) {
+    while (changeIndex < changes.length && changes[changeIndex].date <= day) {
+      const change = changes[changeIndex++], current = rx[change.exercise];
+      if (current) rx[change.exercise] = {...current, sets: change.to, streak: 0, jump_streak: 0, misses: 0, prev: null};
+    }
+  }
   const policy = program.coach_policy;
   const latest = new Map();
   for (const r of records) {
@@ -174,11 +185,14 @@ function replay(program, records, seed, through) {
     r.date >= program.start && (!through || r.date <= through))
     .sort((a, b) => Date.parse(a.started_at) - Date.parse(b.started_at) || (a.session_id < b.session_id ? -1 : 1));
   for (const record of history) {
+    applyChanges(record.date);
     const seen = new Set();
     for (const block of record.blocks) {
       const id = block.exercise;
-      const ex = program.exercises[id];
+      let ex = program.exercises[id];
       if (!ex || !block.sets?.length || !block.sets.some(s => s.done || s.reason) || (policy && block.added)) continue;
+      const pending = changes.slice(changeIndex).find(change => change.exercise === id);
+      if (pending) ex = {...ex, sets: pending.from};
       // A second block of the same exercise in one session is extra volume, not a second exposure.
       if (seen.has(id)) continue;
       seen.add(id);
@@ -190,6 +204,7 @@ function replay(program, records, seed, through) {
       rx[id] = trained ? {...result, since: record.started_at, last_day: record.date} : result;
     }
   }
+  if (through) applyChanges(through);
   for (const id in rx) rx[id] = dayGap(rx[id], through, policy);
   return rx;
 }
