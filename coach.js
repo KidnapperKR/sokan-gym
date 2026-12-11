@@ -1,0 +1,209 @@
+"use strict";
+
+const GymCoach = (() => {
+const WHY = {
+  equipment: "현장 대체 기록 · 평소 목표 유지",
+  mixed: "계획과 실제 수행 차이 · 중량 확인",
+  evidence: "같은 처방의 기록을 더 확인",
+  effort: "여유 반복이 적거나 추가 운동량이 많아 유지",
+  recovery: "최근 컨디션을 확인하고 증량 보류",
+  gap: "운동 공백 뒤 기존 목표 재확인",
+  weekly: "이번 주 세트 조정",
+  start: "시작 무게",
+  same: "지난번과 같게",
+  up_kg: "지난번 모두 성공 → 무게 올림",
+  up_reps: "지난번 모두 성공 → 횟수 올림",
+  up_sets: "지난번 모두 성공 → 세트 되돌림",
+  top: "지난번 모두 성공 · 이 무게 최고 횟수 유지",
+  near: "지난번 근소하게 못 미침 → 그대로",
+  partial: "지난번 세트를 다 못 함 → 그대로",
+  fewer_sets: "뒤 세트에서 힘이 빠짐 → 세트 줄임",
+  fewer_reps: "지난번 차이가 큼 → 횟수 낮춤",
+  lighter: "지난번 차이가 큼 → 무게 낮춤",
+  deload: "3번 연속 못 미침 → 무게 낮춤",
+};
+const round2 = value => Math.round(value * 100) / 100;
+
+function firstRx(ex) {
+  return {kg: ex.kg ?? null, reps: ex.target_reps ?? lowerReps(ex.reps), sets: ex.sets, misses: 0, why: "start", since: null, prev: null};
+}
+
+function lowerReps(reps) {
+  return typeof reps === "string" ? Number(reps.split("-")[0]) : reps;
+}
+
+function loadOf(value, bodyweight) {
+  if (!value) return null;
+  const kg = bodyweight ? value.added_kg : value.kg;
+  return kg ?? null;
+}
+
+function performed(set) {
+  return set.state === "done" || (set.state === "failed" && set.done?.reps > 0);
+}
+
+function legacyStep(ex, rx, block) {
+  const bodyweight = Boolean(ex.bodyweight);
+  block = {...block, sets: block.sets.filter(s => !s.extra && s.role !== "warmup")};
+  const tried = block.sets.filter(s => s.state === "done" || s.state === "failed");
+  if (!tried.length) return rx;
+  const targetReps = lowerReps(block.sets[0].planned.reps);
+  const plannedSets = block.sets.length;
+  const loads = tried.filter(performed).map(s => loadOf(s.done, bodyweight));
+  const plannedKg = bodyweight ? block.sets[0].planned.added_kg ?? null : block.sets[0].planned.kg ?? null;
+  const kg = [...loads].reverse().find(x => x !== null) ?? (plannedKg !== null ? plannedKg : rx.kg);
+  const reps = tried.map(s => s.done.reps);
+  const base = {kg, reps: targetReps, sets: plannedSets};
+  const step = ex.progress || {};
+  const stepKg = ex.step_kg || step.kg || 0;
+  const [low, high] = String(ex.reps).split("-").map(Number);
+  const made = tried.map(s => s.state === "done" && s.done.reps >= targetReps);
+  const out = {...base, misses: rx.misses, why: "same"};
+  if (made.every(Boolean) && tried.length === plannedSets) {
+    out.misses = 0;
+    if (plannedSets < ex.sets) Object.assign(out, {sets: plannedSets + 1, why: "up_sets"});
+    else if (step.reps) {
+      if (targetReps < high) Object.assign(out, {reps: Math.min(targetReps + step.reps, high), why: "up_reps"});
+      else if (stepKg && !bodyweight && kg !== null) Object.assign(out, {kg: round2(kg + stepKg), reps: ex.target_reps, why: "up_kg"});
+      else out.why = "top";
+    } else if (step.kg && kg !== null) Object.assign(out, {kg: round2(kg + step.kg), why: "up_kg"});
+  } else if (made.every(Boolean)) {
+    out.why = "partial";
+  } else {
+    const deficit = reps.reduce((sum, r) => sum + Math.max(0, targetReps - r), 0) / (tried.length * targetReps);
+    const near = deficit <= 0.15 && Math.min(...reps) >= targetReps - 2;
+    const lighter = times => Math.max(ex.min_kg ?? stepKg, round2(kg - times * stepKg));
+    if (near && rx.misses + 1 < 3) Object.assign(out, {misses: rx.misses + 1, why: "near"});
+    else if (near) {
+      if (stepKg && !bodyweight && kg !== null && lighter(1) < kg) Object.assign(out, {kg: lighter(1), misses: 0, why: "deload"});
+      else Object.assign(out, {reps: Math.max(1, targetReps - 1), misses: 0, why: "fewer_reps"});
+    } else if (reps[0] >= targetReps && plannedSets > 2) {
+      Object.assign(out, {sets: plannedSets - 1, misses: 0, why: "fewer_sets"});
+    } else {
+      const fewer = Math.max(bodyweight ? 1 : low, Math.min(targetReps - 1, Math.floor(reps.reduce((a, b) => a + b, 0) / reps.length)));
+      if ((bodyweight || step.reps) && fewer < targetReps) Object.assign(out, {reps: fewer, misses: 0, why: "fewer_reps"});
+      else if (stepKg && !bodyweight && kg !== null && lighter(1) < kg) Object.assign(out, {kg: lighter(deficit > 0.35 ? 2 : 1), misses: 0, why: "lighter"});
+      else Object.assign(out, {misses: rx.misses + 1, why: "near"});
+    }
+  }
+  out.prev = ["kg", "reps", "sets"].some(k => out[k] !== base[k]) ? base : null;
+  return out;
+}
+
+
+// v3 policy: compare exposures at the same planned load and rep target before progressing.
+function step(ex, rx, block, record = {}, policy = null) {
+  if (!policy) return legacyStep(ex, rx, block);
+  const regular = block.sets.filter(s => !s.extra && s.role !== "warmup");
+  const tried = regular.filter(s => s.done);
+  const extras = block.sets.filter(s => s.extra && s.role !== "warmup" && performed(s));
+  const {gap_days, max_extra_sets, high_rep, exposures} = policy;
+  const bodyweight = Boolean(ex.bodyweight);
+  const fallback = {...rx, prev: null};
+  const hold = (why, streak = 0) => ({...fallback, why, streak, misses: 0});
+  const c = record.recovery || {};
+  if (c.discomfort === "yes" || c.fatigue === "high" || c.sleep === "poor" ||
+      block.discomfort === "yes" || record.feeling === "힘들었음" ||
+      block.sets.some(s => s.reason === "discomfort" || s.reason === "fatigue")) return hold("recovery");
+  if (block.sets.some(s => s.reason === "equipment")) return hold("equipment");
+  if (!tried.length) return rx;
+  if (block.added) return rx;
+  const anchor = regular[0].planned;
+  const goal = lowerReps(anchor.reps);
+  const plannedKg = loadOf(anchor, bodyweight) ?? rx.kg;
+  const kg = plannedKg ?? loadOf(tried[0].done, bodyweight);
+  // An older app could overwrite the planned load for later sets. Preserve the anchor.
+  if (tried.some(s => (!bodyweight && loadOf(s.done, false) === null && s.done.reps > 0) ||
+      (bodyweight ? (loadOf(s.done, true) || 0) !== (kg || 0) : s.done.reps > 0 && loadOf(s.done, false) !== kg))) {
+    return hold("mixed");
+  }
+  if (tried.some(s => s.done.reps > high_rep) || extras.length >= max_extra_sets) return hold("effort");
+  // Weekly capped sessions are real training but are not equivalent to the uncapped prescription.
+  if (regular.length < rx.sets && record.coach_week) return hold("weekly");
+  if (rx.since && record.started_at && Date.parse(record.started_at) - Date.parse(rx.since) >= gap_days * 86400000) {
+    return hold("gap");
+  }
+  const same = kg === rx.kg && goal === rx.reps && regular.length === rx.sets;
+  const ready = tried.length === regular.length && tried.every(s => s.state === "done" && s.done.reps >= goal);
+  const lowRir = tried.some(s => (s.done.rir ?? block.rir ?? c.rir ?? Infinity) < 2);
+  if (ready && lowRir) return hold("effort");
+  if (!same && rx.kg !== null) return hold("mixed");
+  // A skipped set with a specific reason is not a failed attempt.
+  if (regular.some(s => !s.done && s.reason)) return hold("partial");
+  if (ready) {
+    const streak = (same ? rx.streak || 0 : 0) + 1;
+    const base = {...rx, kg, streak, misses: 0, why: "evidence", prev: null};
+    if (streak < exposures) return base;
+    const next = legacyStep(ex, base, {...block, sets: regular});
+    // Large equipment jumps require user confirmation; keep the current load.
+    if (next.kg > kg && kg > 0 && (next.kg - kg) / kg > policy.max_load_jump) return hold("equipment");
+    return {...next, streak: 0};
+  }
+  if (tried.length !== regular.length) return hold("partial");
+  return {...legacyStep(ex, rx, {...block, sets: regular}), streak: 0};
+}
+
+function firstAll(program) {
+  return Object.fromEntries(Object.entries(program.exercises).map(([id, ex]) => [id, firstRx(ex)]));
+}
+
+function dayGap(rx, day, policy) {
+  if (!policy || !rx.since || !day) return rx;
+  const last = rx.last_day || rx.since.slice(0, 10);
+  if (Date.parse(day) - Date.parse(last) < policy.gap_days * 86400000) return rx;
+  // Revisit the last successfully prescribed dose without carrying an untested increase across a gap.
+  return {...rx, ...(rx.prev && ["up_kg", "up_reps", "up_sets"].includes(rx.why) ? rx.prev : {}),
+    why: "gap", prev: null, streak: 0, misses: 0};
+}
+
+function replay(program, records, seed, through) {
+  const rx = {...(seed || firstAll(program))};
+  const policy = program.coach_policy;
+  const latest = new Map();
+  for (const r of records) {
+    if (!latest.has(r.session_id) || latest.get(r.session_id).rev < r.rev) latest.set(r.session_id, r);
+  }
+  const history = [...latest.values()].filter(r => r.status !== "void" && r.kind === "strength" &&
+    r.date >= program.start && (!through || r.date <= through))
+    .sort((a, b) => Date.parse(a.started_at) - Date.parse(b.started_at) || (a.session_id < b.session_id ? -1 : 1));
+  for (const record of history) {
+    const seen = new Set();
+    for (const block of record.blocks) {
+      const id = block.exercise;
+      const ex = program.exercises[id];
+      if (!ex || !block.sets?.length || !block.sets.some(s => s.done || s.reason) || (policy && block.added)) continue;
+      // A second block of the same exercise in one session is extra volume, not a second exposure.
+      if (seen.has(id)) continue;
+      seen.add(id);
+      const previous = dayGap(rx[id] || firstRx(ex), record.date, policy);
+      const repeated = policy ? record.blocks.filter(b => b !== block && b.exercise === id)
+        .flatMap(b => b.sets || []).map(s => ({...s, extra: true})) : [];
+      const trained = block.sets.some(s => s.role !== "warmup" && s.done);
+      const result = step(ex, previous, {...block, sets: [...block.sets, ...repeated]}, record, policy);
+      rx[id] = trained ? {...result, since: record.started_at, last_day: record.date} : result;
+    }
+  }
+  for (const id in rx) rx[id] = dayGap(rx[id], through, policy);
+  return rx;
+}
+
+function cap(rx, review, id, day) {
+  if (!review || day < review.start || day > review.end || review.exercise !== id) return rx;
+  const sets = Math.min(rx.sets, review.max_sets);
+  return sets === rx.sets ? rx : {...rx, sets, why: "weekly", prev: {kg: rx.kg, reps: rx.reps, sets: rx.sets}};
+}
+
+return {WHY, firstRx, legacyStep, step, replay, cap, lowerReps, loadOf};
+})();
+
+if (typeof module !== "undefined") {
+  module.exports = GymCoach;
+  if (require.main === module) {
+    const {program, records, through, review, step} = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+    const result = step ? GymCoach.step(...step) : GymCoach.replay(program, records, null, through);
+    if (review) {
+      for (const id in result) result[id] = GymCoach.cap(result[id], review, id, through);
+    }
+    process.stdout.write(JSON.stringify(result));
+  }
+}

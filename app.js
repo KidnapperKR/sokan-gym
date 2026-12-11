@@ -4,7 +4,7 @@ const program = globalThis.GYM_PROGRAM;
 const storageKey = "sokan.gym.web.v1";
 const coachKey = "sokan.gym.coach.v1";
 const schema = "sokan.gym.v2";
-const appRev = "0.7.0";
+const appRev = "0.8.0";
 const restSeconds = program.rest_seconds || 90;
 const app = document.querySelector("#app");
 const sheet = document.querySelector("#sheet");
@@ -184,7 +184,7 @@ function prettyDay(day) {
 // ---- 김계란's prescriptions: plan.json from the Mac (fetched fresh, kept for offline) or the copy built in ----
 
 function validPlan(plan) {
-  return Boolean(plan && plan.v === 2 && plan.rx && typeof plan.rx === "object" && !Number.isNaN(Date.parse(plan.generated_at)));
+  return Boolean(plan && (plan.v === 2 || (plan.v === 3 && plan.rev === program.rev)) && plan.rx && typeof plan.rx === "object" && !Number.isNaN(Date.parse(plan.generated_at)));
 }
 
 function newerPlan(a, b) {
@@ -285,110 +285,39 @@ function routineLabel(id) {
 
 // ---- targets: 김계란's prescription (Mac) → sessions this phone recorded since → this session ----
 
-function lowerReps(reps) {
-  return typeof reps === "string" ? Number(reps.split("-")[0]) : reps;
-}
+const {lowerReps, loadOf, firstRx, WHY: whyText} = GymCoach;
+const upWhy = new Set(["up_kg", "up_reps", "up_sets"]);
+const downWhy = new Set(["lighter", "deload", "fewer_reps", "fewer_sets", "weekly"]);
 
 function programWeek(day) {
   if (!program.start || day < program.start) return 0;
   return Math.floor(Math.round((Date.parse(day) - Date.parse(program.start)) / 86400000) / 7) + 1;
 }
 
-function loadOf(value, bodyweight) {
-  if (!value) return null;
-  const kg = bodyweight ? value.added_kg : value.kg;
-  return kg ?? null;
-}
-
-const whyText = {
-  start: "시작 무게",
-  same: "지난번과 같게",
-  up_kg: "지난번 모두 성공 → 무게 올림",
-  up_reps: "지난번 모두 성공 → 횟수 올림",
-  up_sets: "지난번 모두 성공 → 세트 되돌림",
-  top: "지난번 모두 성공 · 이 무게 최고 횟수 유지",
-  near: "지난번 근소하게 못 미침 → 그대로",
-  partial: "지난번 세트를 다 못 함 → 그대로",
-  fewer_sets: "뒤 세트에서 힘이 빠짐 → 세트 줄임",
-  fewer_reps: "지난번 차이가 큼 → 횟수 낮춤",
-  lighter: "지난번 차이가 큼 → 무게 낮춤",
-  deload: "3번 연속 못 미침 → 무게 낮춤",
-};
-const upWhy = new Set(["up_kg", "up_reps", "up_sets"]);
-const downWhy = new Set(["lighter", "deload", "fewer_reps", "fewer_sets"]);
-const round2 = value => Math.round(value * 100) / 100;
-
-function firstRx(ex) {
-  return {kg: ex.kg ?? null, reps: ex.target_reps ?? lowerReps(ex.reps), sets: ex.sets, misses: 0, why: "start", since: null, prev: null};
-}
-
-// Same step as gym_log.py coach_step(): all sets made → up (a removed set comes back first); slightly short → same
-// again (third time in a row → one step lighter); far short → one set fewer if the first set made it and there are
-// more than 2, else fewer reps (rep-driven) or a lighter weight (two steps when more than 35% short).
-function coachStep(ex, rx, block) {
-  const bodyweight = Boolean(ex.bodyweight);
-  block = {...block, sets: block.sets.filter(s => !s.extra)};
-  const tried = block.sets.filter(s => s.state === "done" || s.state === "failed");
-  if (!tried.length) return rx;
-  const targetReps = lowerReps(block.sets[0].planned.reps);
-  const plannedSets = block.sets.length;
-  const loads = tried.filter(performed).map(s => loadOf(s.done, bodyweight));
-  const plannedKg = bodyweight ? block.sets[0].planned.added_kg ?? null : block.sets[0].planned.kg ?? null;
-  const kg = [...loads].reverse().find(x => x !== null) ?? (plannedKg !== null ? plannedKg : rx.kg);
-  const reps = tried.map(s => s.done.reps);
-  const base = {kg, reps: targetReps, sets: plannedSets};
-  const step = ex.progress || {};
-  const stepKg = ex.step_kg || step.kg || 0;
-  const [low, high] = String(ex.reps).split("-").map(Number);
-  const made = tried.map(s => s.state === "done" && s.done.reps >= targetReps);
-  const out = {...base, misses: rx.misses, why: "same"};
-  if (made.every(Boolean) && tried.length === plannedSets) {
-    out.misses = 0;
-    if (plannedSets < ex.sets) Object.assign(out, {sets: plannedSets + 1, why: "up_sets"});
-    else if (step.reps) {
-      if (targetReps < high) Object.assign(out, {reps: Math.min(targetReps + step.reps, high), why: "up_reps"});
-      else if (stepKg && !bodyweight && kg !== null) Object.assign(out, {kg: round2(kg + stepKg), reps: ex.target_reps, why: "up_kg"});
-      else out.why = "top";
-    } else if (step.kg && kg !== null) Object.assign(out, {kg: round2(kg + step.kg), why: "up_kg"});
-  } else if (made.every(Boolean)) {
-    out.why = "partial";
-  } else {
-    const deficit = reps.reduce((sum, r) => sum + Math.max(0, targetReps - r), 0) / (tried.length * targetReps);
-    const near = deficit <= 0.15 && Math.min(...reps) >= targetReps - 2;
-    const lighter = times => Math.max(ex.min_kg ?? stepKg, round2(kg - times * stepKg));
-    if (near && rx.misses + 1 < 3) Object.assign(out, {misses: rx.misses + 1, why: "near"});
-    else if (near) {
-      if (stepKg && !bodyweight && kg !== null && lighter(1) < kg) Object.assign(out, {kg: lighter(1), misses: 0, why: "deload"});
-      else Object.assign(out, {reps: Math.max(1, targetReps - 1), misses: 0, why: "fewer_reps"});
-    } else if (reps[0] >= targetReps && plannedSets > 2) {
-      Object.assign(out, {sets: plannedSets - 1, misses: 0, why: "fewer_sets"});
-    } else {
-      const fewer = Math.max(bodyweight ? 1 : low, Math.min(targetReps - 1, Math.floor(reps.reduce((a, b) => a + b, 0) / reps.length)));
-      if ((bodyweight || step.reps) && fewer < targetReps) Object.assign(out, {reps: fewer, misses: 0, why: "fewer_reps"});
-      else if (stepKg && !bodyweight && kg !== null && lighter(1) < kg) Object.assign(out, {kg: lighter(deficit > 0.35 ? 2 : 1), misses: 0, why: "lighter"});
-      else Object.assign(out, {misses: rx.misses + 1, why: "near"});
-    }
-  }
-  out.prev = ["kg", "reps", "sets"].some(k => out[k] !== base[k]) ? base : null;
-  return out;
-}
-
 function prescription(id, day, excluded) {
   const ex = program.exercises[id];
-  let rx = coach?.rx?.[id] ? {...coach.rx[id]} : firstRx(ex);
-  const since = rx.since ? Date.parse(rx.since) : -Infinity;
-  const local = liveRecords()
-    .filter(r => r.session_id !== excluded && r.kind === "strength" && (!program.start || r.date >= program.start) &&
-      r.date <= day && Date.parse(r.started_at) > since)
-    .sort((a, b) => Date.parse(a.started_at) - Date.parse(b.started_at));
-  for (const record of local) {
-    for (const block of record.blocks) {
-      if (block.exercise === id && block.sets?.some(s => s.state === "done" || s.state === "failed")) {
-        rx = {...coachStep(ex, rx, block), since: record.started_at};
-      }
-    }
+  const local = liveRecords().filter(r => r.session_id !== excluded);
+  const v3 = coach?.v === 3;
+  const loads = state.backup_program_rev === program.rev ? state.backup_baseline : null;
+  const snapshot = v3 && loads && state.backup_at && Date.parse(state.backup_at) >= Date.parse(coach.generated_at);
+  const baseline = snapshot ? {...program, exercises: Object.fromEntries(Object.entries(program.exercises).map(
+    ([key, item]) => [key, {...item, kg: loads[key] ?? null}]))} : program;
+  let rx;
+  if (snapshot || !coach) {
+    rx = GymCoach.replay(baseline, local, null, day)[id] || firstRx(ex);
+  } else if (v3) {
+    const cutoff = Date.parse(coach.generated_at);
+    // Only replay new sessions beyond this snapshot. Edits of earlier sessions need a private backup.
+    const fresh = local.filter(r => r.rev === 1 && Date.parse(r.submitted_at || r.started_at) > cutoff);
+    const seed = Object.fromEntries(Object.entries(coach.rx).map(([key, item]) => [key,
+      {...firstRx(baseline.exercises[key]), ...item, why: "same"}]));
+    rx = GymCoach.replay(baseline, fresh, seed, day)[id] || firstRx(ex);
+  } else {
+    const seed = coach?.rx || null;
+    const since = seed?.[id]?.since ? Date.parse(seed[id].since) : -Infinity;
+    rx = GymCoach.replay(baseline, local.filter(r => Date.parse(r.started_at) > since), seed, day)[id] || firstRx(ex);
   }
-  return rx;
+  return GymCoach.cap(rx, v3 ? coach.week : null, id, day);
 }
 
 function sourceOf(why) {
@@ -437,7 +366,8 @@ function targetFor(block, j, record) {
   if (range) target.range = range;
   for (let k = j - 1; k >= 0; k--) {
     const kg = loadOf(block.sets[k].done, block.bodyweight);
-    if (kg !== null) return {...target, kg, source: "session"};
+    if (kg !== null && block.sets[k].role !== "warmup") return {...target, kg, source: "session",
+      reason: block.sets[k].reason === "equipment" && kg !== target.kg ? "equipment" : undefined};
   }
   return target;
 }
@@ -573,6 +503,7 @@ function start(kind) {
     kind: isRun ? "run" : "strength", date: day, started_at: stamp(date),
     routine: isRun ? null : current.routine.id, program_rev: program.rev,
     makeup_for: isRun ? null : current.makeup, note: "",
+    ...(kind === "strength" && coach?.week && day >= coach.week.start && day <= coach.week.end ? {coach_week: true} : {}),
     blocks: kind === "strength" ? current.routine.blocks.map(options => makeBlock(options, options[0], day, sessionId)) : [],
     device: {app: "sokan-gym-web", app_rev: appRev, tz: offset(date)}
   };
@@ -616,13 +547,20 @@ function setResult(blockIndex, setIndex, result) {
     (draft.record.events ||= []).push({at: stamp(new Date()), exercise: block.exercise, label: block.label,
       set: item.n, action: result ? result.state : "cleared", ...(result ? {done: result.done} : {})});
     if (!result) {
+      delete item.reason;
       item.state = "skipped";
       item.done = null;
       return;
     }
     item.state = result.state;
     item.done = result.done;
-    item.planned = plannedFrom(result.target, block.bodyweight);
+    if (result.reason) item.reason = result.reason;
+    else delete item.reason;
+    if (result.role) item.role = result.role;
+    else if (Object.hasOwn(result, "role")) delete item.role;
+    if (item.planned.kg === null && !block.bodyweight && result.target.source !== "session" && result.target.kg !== null) {
+      item.planned = plannedFrom(result.target, block.bodyweight);
+    }
     const seconds = restFor(block.exercise);
     draft.rest = {ends: Date.now() + seconds * 1000, seconds};
   })) return false;
@@ -664,6 +602,23 @@ function stepper(label, input, seed = 0) {
   return wrap;
 }
 
+const reasons = {equipment: "기구·중량 사용 불가", time: "시간 부족", fatigue: "피로", discomfort: "불편함", other: "기타"};
+const discomfortOptions = {no: "없음", yes: "있음"};
+
+function optionalSelect(options, value) {
+  const select = node("select", null);
+  for (const [key, label] of Object.entries({"": "선택 안 함", ...options})) {
+    select.append(node("option", label, {value: key, selected: (value ?? "") === key}));
+  }
+  return select;
+}
+
+function optionalDetails(label) {
+  const details = node("details", null, {className: "secondary"});
+  details.append(node("summary", label));
+  return details;
+}
+
 function setEditor(i, j, mode = "done") {
   const block = state.draft.record.blocks[i];
   const item = block.sets[j];
@@ -690,7 +645,26 @@ function setEditor(i, j, mode = "done") {
     if (item.extra) sheet.append(node("p", "추가 세트는 목표보다 많이 해도 기록할 수 있어요. 목표 이상이면 완료로 저장돼요.", {className: "muted"}));
     actions(sheet, button("0회 (한 번도 못 함)", () => { reps.value = "0"; }));
   }
-  sheet.append(output);
+  const context = optionalDetails("기록 맥락 (선택)");
+  const rir = numberInput(item.done?.rir, "1", 10);
+  const reason = optionalSelect(reasons, item.reason);
+  const role = optionalSelect({work: "본세트", warmup: "워밍업"}, item.role);
+  context.append(field("여유 반복수 (0~10)", rir), field("대체·미수행 사유", reason), field("세트 구분", role));
+  context.append(button("미수행 사유만 저장", () => {
+    if (!editDraft(draft => {
+      const set = draft.record.blocks[i].sets[j];
+      set.state = "skipped";
+      set.done = null;
+      if (reason.value) set.reason = reason.value;
+      else delete set.reason;
+      if (role.value) set.role = role.value;
+      else delete set.role;
+      (draft.record.events ||= []).push({at: stamp(new Date()), exercise: block.exercise, label: block.label,
+        set: set.n, action: "cleared"});
+    })) return;
+    sheet.close();
+  }, "quiet"));
+  sheet.append(context, output);
   actions(sheet, button(failing ? (item.extra ? "기록 저장" : "실패로 저장") : "저장", () => {
     const kgValue = kg.value === "" && !kg.validity.badInput ? null : kg.valueAsNumber;
     const count = reps.valueAsNumber;
@@ -703,9 +677,14 @@ function setEditor(i, j, mode = "done") {
       output.textContent = "목표 " + target.reps + "회를 다 했다면 ✓ 체크로 저장해 주세요.";
       return;
     }
+    if (!rir.checkValidity()) {
+      output.textContent = "여유 반복수는 0~10 정수로 넣어 주세요.";
+      return;
+    }
     const done = {kg: block.bodyweight ? null : kgValue, reps: count};
+    if (rir.value !== "") done.rir = rir.valueAsNumber;
     if (block.bodyweight && kgValue !== null) done.added_kg = kgValue;
-    const result = {state: count === 0 || (failing && (!item.extra || count < target.reps)) ? "failed" : "done", done, target};
+    const result = {state: count === 0 || (failing && (!item.extra || count < target.reps)) ? "failed" : "done", done, target, reason: reason.value, role: role.value};
     if (setResult(i, j, result)) sheet.close();
   }, "primary"), button("닫기", () => sheet.close()));
 }
@@ -760,6 +739,23 @@ function renderBlock(block, i) {
     commit({...state, exercise_notes: notes});
   });
   section.append(field("종목 특이사항 · 자동 저장", exerciseNote));
+  const context = optionalDetails("오늘 이 종목의 상태 (선택)");
+  const rir = numberInput(block.rir, "1", 10);
+  const discomfort = optionalSelect(discomfortOptions, block.discomfort);
+  const note = node("textarea", null, {value: block.note || ""});
+  context.append(field("세트별 입력이 없을 때 여유 반복수", rir), field("동작 중 불편함", discomfort),
+    field("오늘 이 종목의 메모", note));
+  for (const [key, input] of Object.entries({rir, discomfort, note})) {
+    input.addEventListener("change", () => {
+      if (!input.checkValidity()) return;
+      editDraft(draft => {
+        const target = draft.record.blocks[i];
+        if (!input.value) delete target[key];
+        else target[key] = key === "rir" ? input.valueAsNumber : input.value;
+      }, false);
+    });
+  }
+  section.append(context);
   if (block.added) section.append(button("추가한 운동 삭제", () => {
     if (block.sets.some(s => s.done) && !confirm("이 운동에 기록한 세트도 함께 삭제할까요?")) return;
     clearUndo();
@@ -813,7 +809,7 @@ function renderBlock(block, i) {
       else {
         const done = {kg: block.bodyweight ? null : target.kg, reps: target.reps};
         if (block.bodyweight && target.kg !== null) done.added_kg = target.kg;
-        setResult(i, j, {state: "done", done, target});
+        setResult(i, j, {state: "done", done, target, reason: target.reason});
       }
     }, "check");
     check.setAttribute("aria-label", block.label + " " + item.n + "세트 " + (recorded ? "해제" : "체크"));
@@ -1032,6 +1028,21 @@ function finishSheet() {
   }
   feeling.addEventListener("change", () => { editDraft(draft => { draft.record.feeling = feeling.value; }, false); });
   sheet.append(field("오늘 운동 난이도 (선택)", feeling));
+  const recovery = record.recovery || {};
+  const context = optionalDetails("회복 상태 (선택)");
+  const fatigue = optionalSelect({low: "낮음", normal: "보통", high: "높음"}, recovery.fatigue);
+  const sleep = optionalSelect({poor: "부족", ok: "보통", good: "충분"}, recovery.sleep);
+  const discomfort = optionalSelect(discomfortOptions, recovery.discomfort);
+  const inputs = {fatigue, sleep, discomfort};
+  context.append(field("피로", fatigue), field("수면", sleep), field("운동 중 불편함", discomfort));
+  for (const [key, input] of Object.entries(inputs)) {
+    input.addEventListener("change", () => editDraft(draft => {
+      const current = draft.record.recovery ||= {};
+      if (input.value) current[key] = input.value;
+      else delete current[key];
+    }, false));
+  }
+  sheet.append(context);
   const output = node("output", null);
   sheet.append(output);
   function save(mode) {
@@ -1049,10 +1060,15 @@ function finishSheet() {
     const blocks = record.blocks.map(block => ({
       exercise: block.exercise, label: block.label,
       ...(block.added ? {added: true} : {}),
-      sets: block.sets.map((set, j) => ({
+      ...(block.rir === undefined ? {} : {rir: block.rir}),
+      ...(block.discomfort ? {discomfort: block.discomfort} : {}),
+      ...(block.note ? {note: block.note} : {}),
+      sets: block.sets.map(set => ({
         n: set.n, state: set.state, done: set.done,
         ...(set.extra ? {extra: true} : {}),
-        planned: set.state === "skipped" ? plannedFrom(targetFor(block, j, record), block.bodyweight) : set.planned
+        ...(set.role ? {role: set.role} : {}),
+        ...(set.reason ? {reason: set.reason} : {}),
+        planned: set.planned
       }))
     }));
     if (run.enabled) {
@@ -1063,7 +1079,9 @@ function finishSheet() {
     const earliest = Date.parse(record.submitted_at || record.ended_at || record.started_at);
     const time = stamp(new Date(Math.max(Date.now(), earliest)));
     const exercise_settings = Object.fromEntries(["rest_settings", "favorites", "custom_exercises", "exercise_notes"].map(k => [k, state[k] || {}]));
-    const entry = queueRecord({...record, schema, feeling: feeling.value, note: note.value, blocks, exercise_settings,
+    const recordedRecovery = Object.fromEntries(Object.entries(inputs)
+      .filter(([, input]) => input.value).map(([key, input]) => [key, input.value]));
+    const entry = queueRecord({...record, schema, recovery: recordedRecovery, feeling: feeling.value, note: note.value, blocks, exercise_settings,
       ended_at: record.ended_at || time, submitted_at: time});
     if (entry) handoff(entry, mode);
   }
@@ -1188,7 +1206,7 @@ function renderProgress() {
 function renderPrivateSync() {
   const section = card(null, "settings");
   const panel = more("다른 기기의 운동 기록 가져오기");
-  panel.append(node("p", "파일 앱의 iCloud Drive → 단축어 → SOKAN-gym → SOKAN-동기화에서 운동-백업.json을 선택하세요. 이 기기의 기존 설정은 유지하고 없는 설정과 최신 기록을 가져옵니다.", {className: "muted"}));
+  panel.append(node("p", "파일 앱의 iCloud Drive → 단축어 → SOKAN-gym → SOKAN-동기화에서 운동-백업.json을 선택하세요. 이 기기의 기존 설정은 유지하고 없는 설정과 최신 기록을 가져옵니다. 다른 기기의 기록과 정정은 백업을 가져온 뒤 계산에 반영됩니다.", {className: "muted"}));
   const input = node("input", null, {type: "file", accept: ".json,application/json"});
   const output = node("output", null);
   input.addEventListener("change", async () => {
@@ -1207,6 +1225,14 @@ function renderPrivateSync() {
       for (const key of ["rest_settings", "favorites", "custom_exercises", "exercise_notes"]) {
         const remote = backup.settings[key];
         next[key] = {...(remote && typeof remote === "object" && !Array.isArray(remote) ? remote : {}), ...(state[key] || {})};
+      }
+      if (Number.isFinite(Date.parse(backup.exported_at)) &&
+          (!state.backup_at || Date.parse(backup.exported_at) > Date.parse(state.backup_at))) {
+        next.backup_at = backup.exported_at;
+        next.backup_program_rev = backup.program_rev;
+        next.backup_baseline = Object.fromEntries(Object.entries(backup.baseline_loads || {})
+          .filter(([key, value]) => Object.hasOwn(program.exercises, key) &&
+            (value === null || Number.isFinite(value) && value >= 0)));
       }
       if (!commit(next)) return;
       output.textContent = "기록 " + count + "개와 없는 설정을 가져왔어요.";

@@ -1,6 +1,6 @@
 const prefix = "sokan-gym:" + self.registration.scope + ":";
-const cacheName = prefix + "10a7a73b88a3b6ede3e61925d218f4127cac27f275e8b63314ed29cccfbc1f13";
-const paths = ["./", "./index.html", "./app.js", "./style.css", "./program.js", "./body.js", "./manifest.webmanifest", "./icon.png"];
+const cacheName = prefix + "3c0f3dc33185e381a0710293ce7a956d6f95e25a5f08904720a62d2b370a73a3";
+const paths = ["./", "./index.html", "./app.js", "./coach.js", "./style.css", "./program.js", "./body.js", "./manifest.webmanifest", "./icon.png"];
 const urls = new Set(paths.map(path => new URL(path, self.registration.scope).href));
 
 self.addEventListener("install", event => {
