@@ -134,3 +134,9 @@ dialog output:not(:empty)::before, .card output:not(:empty)::before { content: "
 dialog::backdrop { background: #000a; }
 #update { position: fixed; top: max(.5rem, env(safe-area-inset-top)); left: 50%; transform: translateX(-50%); z-index: 3; width: min(34rem, calc(100% - 1.5rem)); display: flex; gap: .6rem; align-items: center; padding: .6rem .6rem .6rem .9rem; border: 1px solid var(--line-strong); background: var(--paper); border-radius: 14px; box-shadow: 0 6px 24px #0002; }
 #update span { flex: 1; font-weight: 600; }
+
+.okr h3 { margin: 1rem 0 .4rem; font-size: 1rem; }
+.okr-targets { margin: 0 0 .8rem; padding: 0; list-style: none; }
+.okr-targets li { display: flex; flex-wrap: wrap; justify-content: space-between; gap: .15rem .6rem;
+  padding: .4rem 0; border-bottom: 1px solid var(--line); }
+.okr-targets small { flex-basis: 100%; color: var(--muted); }

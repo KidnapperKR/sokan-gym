@@ -4,7 +4,7 @@ const program = globalThis.GYM_PROGRAM;
 const storageKey = "sokan.gym.web.v1";
 const coachKey = "sokan.gym.coach.v1";
 const schema = "sokan.gym.v2";
-const appRev = "0.8.0";
+const appRev = "0.9.0";
 const restSeconds = program.rest_seconds || 90;
 const app = document.querySelector("#app");
 const sheet = document.querySelector("#sheet");
@@ -1230,12 +1230,27 @@ function renderPrivateSync() {
           (!state.backup_at || Date.parse(backup.exported_at) > Date.parse(state.backup_at))) {
         next.backup_at = backup.exported_at;
         next.backup_program_rev = backup.program_rev;
+        const body = backup.body_composition_goal;
+        const drop = body?.fat_percentage_point_drop;
+        const loss = body?.max_skeletal_muscle_loss_kg;
+        if ([drop?.["3"], drop?.["6"], loss].every(x => Number.isFinite(x) && x >= 0 && x <= 10)) {
+          next.body_composition_goal = {fat_percentage_point_drop: {"3": drop["3"], "6": drop["6"]},
+            max_skeletal_muscle_loss_kg: loss};
+        } else {
+          delete next.body_composition_goal;
+        }
         next.backup_baseline = Object.fromEntries(Object.entries(backup.baseline_loads || {})
           .filter(([key, value]) => Object.hasOwn(program.exercises, key) &&
             (value === null || Number.isFinite(value) && value >= 0)));
       }
       if (!commit(next)) return;
       output.textContent = "기록 " + count + "개와 없는 설정을 가져왔어요.";
+      const goals = app.querySelector(".okr");
+      if (goals) {
+        const expanded = goals.querySelector("details").open;
+        goals.replaceWith(okrCard(dayString()));
+        app.querySelector(".okr details").open = expanded;
+      }
     } catch (error) { output.textContent = "가져오지 못했어요. iCloud의 운동 백업 파일을 확인해 주세요."; }
   });
   panel.append(field("운동 백업 파일", input), output);
@@ -1370,6 +1385,51 @@ function programPhase(day) {
   return programWeek(day) + "주차 · 김계란이 기록대로 무게를 조정해요";
 }
 
+function okrCard(day) {
+  const okr = program.okr;
+  if (!okr?.periods.length) return;
+  const section = node("section", null, {className: "card okr"});
+  const panel = more("3개월·6개월 운동 목표");
+  panel.append(node("p", "상체 A·B의 어깨 운동부터 기록해 보세요. " +
+    "아래는 기간 목표예요. 오늘 할 무게와 횟수는 위 운동 카드에 있어요.", {className: "muted"}));
+  const records = liveRecords();
+  for (const period of GymCoach.okrProgress(okr, records, day)) {
+    const list = node("ul", null, {className: "okr-targets"});
+    for (const target of period.targets) {
+      const label = program.exercises[target.exercise].label;
+      const kg = target.kg === null ? "맨몸 " : target.kg + "kg × ";
+      const sets = target.sets > 1 ? " × " + target.sets + "세트" : "";
+      const item = node("li", null);
+      item.append(node("strong", label), node("span", kg + target.reps + "회" + sets));
+      const shown = target.exercise === "lateral_raise" ? target.best : target.recent;
+      if (shown) {
+        const last = shown.kg === null ? "맨몸 " : shown.kg + "kg × ";
+        const label = target.exercise === "lateral_raise" ? "이 기기 최고 " : "이 기기 최근 ";
+        const extra = shown.extra ? " (추가 세트)" : "";
+        item.append(node("small", label + last + shown.reps + "회" + extra + " · 달성 " +
+          Math.min(target.hits, okr.check_days) + "/" + okr.check_days + "일"));
+      } else {
+        item.append(node("small", "이 기기 비교 기록 없음"));
+      }
+      list.append(item);
+    }
+    panel.append(node("h3", period.months + "개월 · " + period.end + "까지"), list);
+  }
+  panel.append(node("p", "머신 표시 중량과 덤벨 한 손 중량을 각각 기록해요. 두 종목 중 하나를 선택해도 돼요. " +
+    "평소 주는 근력 4회 달성률 " + okr.attendance_percent + "%, 바쁜 주는 2회가 기준이에요.", {className: "muted"}));
+  panel.append(node("p", "같은 옷으로 어깨 핏을 4주마다 비교해요. 인바디는 처음과 6주마다 같은 조건에서 확인해요.", {className: "muted"}));
+  const body = state.backup_program_rev === program.rev && state.body_composition_goal;
+  if (body) {
+    const drops = body.fat_percentage_point_drop;
+    panel.append(node("p", "인바디 잠정 목표 · 체지방률 3개월 −" + drops["3"] + "%p, 6개월 −" +
+      drops["6"] + "%p. 골격근량 감소 " + body.max_skeletal_muscle_loss_kg + "kg 이내.", {className: "muted"}));
+  } else {
+    panel.append(node("p", "개인 인바디 목표는 운동 백업을 가져오면 표시돼요.", {className: "muted"}));
+  }
+  section.append(panel);
+  return section;
+}
+
 function render() {
   app.replaceChildren();
   restView = null;
@@ -1428,6 +1488,8 @@ function render() {
     if (!day.makeup) options.push(button("러닝만 " + program.run_minutes.standalone + "분", () => start("run")));
     actions(section, ...options);
   }
+  const goals = okrCard(seenDate);
+  if (goals) app.append(goals);
   renderPending();
   renderProbe();
   renderHistory();

@@ -3,6 +3,7 @@
 const GymCoach = (() => {
 const WHY = {
   equipment: "현장 대체 기록 · 평소 목표 유지",
+  load_step: "기구 증량 폭 확인 · 여유 반복 기록 필요",
   mixed: "계획과 실제 수행 차이 · 중량 확인",
   evidence: "같은 처방의 기록을 더 확인",
   effort: "여유 반복이 적거나 추가 운동량이 많아 유지",
@@ -100,7 +101,7 @@ function step(ex, rx, block, record = {}, policy = null) {
   const {gap_days, max_extra_sets, high_rep, exposures} = policy;
   const bodyweight = Boolean(ex.bodyweight);
   const fallback = {...rx, prev: null};
-  const hold = (why, streak = 0) => ({...fallback, why, streak, misses: 0});
+  const hold = (why, streak = 0) => ({...fallback, why, streak, misses: 0, jump_streak: 0});
   const c = record.recovery || {};
   if (c.discomfort === "yes" || c.fatigue === "high" || c.sleep === "poor" ||
       block.discomfort === "yes" || record.feeling === "힘들었음" ||
@@ -125,19 +126,25 @@ function step(ex, rx, block, record = {}, policy = null) {
   }
   const same = kg === rx.kg && goal === rx.reps && regular.length === rx.sets;
   const ready = tried.length === regular.length && tried.every(s => s.state === "done" && s.done.reps >= goal);
-  const lowRir = tried.some(s => (s.done.rir ?? block.rir ?? c.rir ?? Infinity) < 2);
+  const rir = tried.map(s => s.done.rir ?? block.rir ?? c.rir);
+  const lowRir = rir.some(value => value !== undefined && value !== null && value < 2);
+  const confirmedReserve = rir.every(value => Number.isInteger(value) && value >= 2);
   if (ready && lowRir) return hold("effort");
   if (!same && rx.kg !== null) return hold("mixed");
   // A skipped set with a specific reason is not a failed attempt.
   if (regular.some(s => !s.done && s.reason)) return hold("partial");
   if (ready) {
     const streak = (same ? rx.streak || 0 : 0) + 1;
-    const base = {...rx, kg, streak, misses: 0, why: "evidence", prev: null};
+    const jumpStreak = confirmedReserve ? (same ? rx.jump_streak || 0 : 0) + 1 : 0;
+    const base = {...rx, kg, streak, jump_streak: jumpStreak, misses: 0, why: "evidence", prev: null};
     if (streak < exposures) return base;
     const next = legacyStep(ex, base, {...block, sets: regular});
-    // Large equipment jumps require user confirmation; keep the current load.
-    if (next.kg > kg && kg > 0 && (next.kg - kg) / kg > policy.max_load_jump) return hold("equipment");
-    return {...next, streak: 0};
+    if (next.kg > kg && kg > 0 && (next.kg - kg) / kg > policy.max_load_jump) {
+      // When equipment has no smaller increment, require repeated explicit reserve at the old load.
+      if (!ex.large_step_after_rir || jumpStreak < exposures) return {...base, why: "load_step"};
+      next.reps = lowerReps(ex.reps);
+    }
+    return {...next, streak: 0, jump_streak: 0};
   }
   if (tried.length !== regular.length) return hold("partial");
   return {...legacyStep(ex, rx, {...block, sets: regular}), streak: 0};
@@ -153,7 +160,7 @@ function dayGap(rx, day, policy) {
   if (Date.parse(day) - Date.parse(last) < policy.gap_days * 86400000) return rx;
   // Revisit the last successfully prescribed dose without carrying an untested increase across a gap.
   return {...rx, ...(rx.prev && ["up_kg", "up_reps", "up_sets"].includes(rx.why) ? rx.prev : {}),
-    why: "gap", prev: null, streak: 0, misses: 0};
+    why: "gap", prev: null, streak: 0, misses: 0, jump_streak: 0};
 }
 
 function replay(program, records, seed, through) {
@@ -193,15 +200,58 @@ function cap(rx, review, id, day) {
   return sets === rx.sets ? rx : {...rx, sets, why: "weekly", prev: {kg: rx.kg, reps: rx.reps, sets: rx.sets}};
 }
 
-return {WHY, firstRx, legacyStep, step, replay, cap, lowerReps, loadOf};
+function okrProgress(okr, records, day) {
+  if (!okr) return [];
+  const latest = new Map();
+  for (const record of records) {
+    if (!latest.has(record.session_id) || latest.get(record.session_id).rev < record.rev) {
+      latest.set(record.session_id, record);
+    }
+  }
+  const history = [...latest.values()].filter(r => r.kind === "strength" && r.status !== "void" && r.date <= day)
+    .sort((a, b) => Date.parse(b.started_at) - Date.parse(a.started_at));
+  return okr.periods.map(period => ({
+    ...period, targets: period.targets.map(target => {
+      const days = new Set();
+      let recent = null;
+      let best = null;
+      for (const record of history) {
+        if (record.date > period.end) continue;
+        for (const block of record.blocks) {
+          if (block.exercise !== target.exercise) continue;
+          const work = (block.sets || []).filter(s => s.role !== "warmup" && performed(s));
+          for (const set of work) {
+            const {kg, reps} = set.done;
+            if (target.kg === null ? (kg !== null || set.done.added_kg > 0) : !Number.isFinite(kg)) continue;
+            if (!best || kg > best.kg || (kg === best.kg && reps > best.reps)) {
+              best = {kg, reps, extra: Boolean(set.extra), date: record.date};
+            }
+          }
+          const sets = (block.sets || []).filter(s => !s.extra && s.role !== "warmup").slice(0, target.sets);
+          if (sets.length !== target.sets || sets.some(s => s.reason === "equipment" || !performed(s))) continue;
+          const kg = sets[0].done.kg;
+          if (sets.some(s => s.done.kg !== kg)) continue;
+          if (target.kg === null ? (kg !== null || sets.some(s => s.done.added_kg > 0)) : !Number.isFinite(kg)) continue;
+          const reps = Math.min(...sets.map(s => s.done.reps));
+          if (!recent) recent = {kg, reps, date: record.date};
+          if (record.date >= okr.start && (target.kg === null || kg >= target.kg) && reps >= target.reps) days.add(record.date);
+        }
+      }
+      return {...target, recent, best, hits: days.size};
+    }),
+  }));
+}
+
+return {WHY, firstRx, legacyStep, step, replay, cap, lowerReps, loadOf, okrProgress};
 })();
 
 if (typeof module !== "undefined") {
   module.exports = GymCoach;
   if (require.main === module) {
-    const {program, records, through, review, step} = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
-    const result = step ? GymCoach.step(...step) : GymCoach.replay(program, records, null, through);
-    if (review) {
+    const {program, records, through, review, step, okr} = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+    const result = okr ? GymCoach.okrProgress(okr, records, through) :
+      step ? GymCoach.step(...step) : GymCoach.replay(program, records, null, through);
+    if (!okr && review) {
       for (const id in result) result[id] = GymCoach.cap(result[id], review, id, through);
     }
     process.stdout.write(JSON.stringify(result));
