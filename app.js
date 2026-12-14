@@ -223,9 +223,9 @@ function refreshCoach() {
 
 // ---- records ----
 
-// A failed set with at least one rep is real training; a 0-rep attempt is not.
+// A set with at least one rep is real training; a 0-rep attempt is not (shared with coach.js).
 function performed(set) {
-  return set.state === "done" || (set.state === "failed" && set.done?.reps > 0);
+  return GymCoach.performed(set);
 }
 
 function strengthDone(record) {
@@ -536,8 +536,10 @@ function flash(message) {
   undoTimer = setTimeout(clearUndo, 5000);
 }
 
-// result: null clears the set; otherwise {state: "done"|"failed", done, target}.
+// result: null clears the set; otherwise {done, target}. Whichever button saved it, success or
+// failure is judged from the numbers against the planned set (GymCoach.judge, 2026-12-14).
 function setResult(blockIndex, setIndex, result) {
+  let judged = null;
   const previous = state.draft.record.blocks[blockIndex].sets[setIndex];
   const previousRest = state.draft.rest ?? null;
   if (result) unlockAudio();
@@ -545,14 +547,13 @@ function setResult(blockIndex, setIndex, result) {
     const block = draft.record.blocks[blockIndex];
     const item = block.sets[setIndex];
     (draft.record.events ||= []).push({at: stamp(new Date()), exercise: block.exercise, label: block.label,
-      set: item.n, action: result ? result.state : "cleared", ...(result ? {done: result.done} : {})});
+      set: item.n, action: result ? (result.state || "done") : "cleared", ...(result ? {done: result.done} : {})});
     if (!result) {
       delete item.reason;
       item.state = "skipped";
       item.done = null;
       return;
     }
-    item.state = result.state;
     item.done = result.done;
     if (result.reason) item.reason = result.reason;
     else delete item.reason;
@@ -561,10 +562,11 @@ function setResult(blockIndex, setIndex, result) {
     if (item.planned.kg === null && !block.bodyweight && result.target.source !== "session" && result.target.kg !== null) {
       item.planned = plannedFrom(result.target, block.bodyweight);
     }
+    item.state = judged = GymCoach.judge(item, block.bodyweight);
     const seconds = restFor(block.exercise);
     draft.rest = {ends: Date.now() + seconds * 1000, seconds};
   })) return false;
-  flash(!result ? "체크를 풀었어요" : result.state === "failed" ?
+  flash(!result ? "체크를 풀었어요" : judged === "failed" ?
     (result.done.reps === 0 ? "0회로 저장 · 휴식 시작" : result.done.reps + "회만 함으로 저장 · 휴식 시작") :
     "세트 완료 · 휴식 시작");
   notice.append(button("되돌리기", () => {
@@ -642,7 +644,7 @@ function setEditor(i, j, mode = "done") {
     stepper(failing ? "실제로 한 횟수" : "횟수", reps, failing ? Math.max(target.reps - 1, 0) : target.reps));
   if (failing) {
     sheet.append(node("p", "실제로 한 횟수를 넣어요. 한 번도 못 들었으면 0회.", {className: "muted"}));
-    if (item.extra) sheet.append(node("p", "추가 세트는 목표보다 많이 해도 기록할 수 있어요. 목표 이상이면 완료로 저장돼요.", {className: "muted"}));
+    sheet.append(node("p", "어느 버튼으로 저장하든 목표 무게·횟수 이상이면 성공, 못 미치면 실패로 자동 처리돼요.", {className: "muted"}));
     actions(sheet, button("0회 (한 번도 못 함)", () => { reps.value = "0"; }));
   }
   const context = optionalDetails("기록 맥락 (선택)");
@@ -671,10 +673,6 @@ function setEditor(i, j, mode = "done") {
     if (!reps.checkValidity() || reps.value === "" || !Number.isInteger(count) || count < 0 || (kgValue !== null &&
       (!Number.isFinite(kgValue) || kgValue < 0 || kgValue > 1000000))) {
       output.textContent = "무게는 0 이상, 횟수는 0 이상의 정수로 넣어 주세요.";
-      return;
-    }
-    if (failing && !item.extra && count >= target.reps) {
-      output.textContent = "목표 " + target.reps + "회를 다 했다면 ✓ 체크로 저장해 주세요.";
       return;
     }
     if (!rir.checkValidity()) {

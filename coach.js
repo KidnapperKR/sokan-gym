@@ -4,7 +4,9 @@ const GymCoach = (() => {
 const WHY = {
   equipment: "현장 대체 기록 · 평소 목표 유지",
   load_step: "기구 증량 폭 확인 · 여유 반복 기록 필요",
-  mixed: "계획과 실제 수행 차이 · 중량 확인",
+  mixed: "계획과 다른 무게로 하다 못 미침 → 계획 무게 유지",
+  heavier: "계획보다 무겁게 모두 성공 → 그 무게로 진행",
+  under: "계획보다 가볍게 함 → 계획 무게 유지",
   evidence: "같은 처방의 기록을 더 확인",
   effort: "여유 반복이 적거나 추가 운동량이 많아 유지",
   recovery: "최근 컨디션을 확인하고 증량 보류",
@@ -39,14 +41,30 @@ function loadOf(value, bodyweight) {
   return kg ?? null;
 }
 
+// A set with at least one rep is real training, whichever button saved it; a 0-rep attempt is not.
 function performed(set) {
-  return set.state === "done" || (set.state === "failed" && set.done?.reps > 0);
+  return Boolean(set.done && set.done.reps > 0);
+}
+
+// Success or failure comes from the numbers, never from the button that was pressed (2026-12-14).
+// A set succeeds when its reps reach the planned reps at the planned load or heavier.
+function judge(set, bodyweight = false) {
+  if (!set.done) return "skipped";
+  const reps = Number(set.done.reps) || 0;
+  if (reps <= 0) return "failed";
+  const planned = set.planned || {};
+  const goal = lowerReps(planned.reps);
+  if (Number.isFinite(goal) && reps < goal) return "failed";
+  const want = bodyweight ? (planned.added_kg ?? 0) : planned.kg;
+  if (want === null || want === undefined) return "done";
+  const got = bodyweight ? (set.done.added_kg ?? 0) : set.done.kg;
+  return got !== null && got !== undefined && got >= want ? "done" : "failed";
 }
 
 function legacyStep(ex, rx, block) {
   const bodyweight = Boolean(ex.bodyweight);
   block = {...block, sets: block.sets.filter(s => !s.extra && s.role !== "warmup")};
-  const tried = block.sets.filter(s => s.state === "done" || s.state === "failed");
+  const tried = block.sets.filter(s => s.done);
   if (!tried.length) return rx;
   const targetReps = lowerReps(block.sets[0].planned.reps);
   const plannedSets = block.sets.length;
@@ -58,7 +76,7 @@ function legacyStep(ex, rx, block) {
   const step = ex.progress || {};
   const stepKg = ex.step_kg || step.kg || 0;
   const [low, high] = String(ex.reps).split("-").map(Number);
-  const made = tried.map(s => s.state === "done" && s.done.reps >= targetReps);
+  const made = tried.map(s => judge(s, bodyweight) === "done" && s.done.reps >= targetReps);
   const out = {...base, misses: rx.misses, why: "same"};
   if (made.every(Boolean) && tried.length === plannedSets) {
     out.misses = 0;
@@ -108,45 +126,66 @@ function step(ex, rx, block, record = {}, policy = null) {
       block.sets.some(s => s.reason === "discomfort" || s.reason === "fatigue")) return hold("recovery");
   if (block.sets.some(s => s.reason === "equipment")) return hold("equipment");
   if (!tried.length) return rx;
-  if (block.added) return rx;
   const anchor = regular[0].planned;
   const goal = lowerReps(anchor.reps);
   const plannedKg = loadOf(anchor, bodyweight) ?? rx.kg;
-  const kg = plannedKg ?? loadOf(tried[0].done, bodyweight);
-  // An older app could overwrite the planned load for later sets. Preserve the anchor.
-  if (tried.some(s => (!bodyweight && loadOf(s.done, false) === null && s.done.reps > 0) ||
-      (bodyweight ? (loadOf(s.done, true) || 0) !== (kg || 0) : s.done.reps > 0 && loadOf(s.done, false) !== kg))) {
-    return hold("mixed");
-  }
+  // A weighted set with reps but no load cannot be judged.
+  if (!bodyweight && tried.some(s => s.done.reps > 0 && loadOf(s.done, false) === null)) return hold("mixed");
   if (tried.some(s => s.done.reps > high_rep) || extras.length >= max_extra_sets) return hold("effort");
   // Weekly capped sessions are real training but are not equivalent to the uncapped prescription.
   if (regular.length < rx.sets && record.coach_week) return hold("weekly");
   if (rx.since && record.started_at && Date.parse(record.started_at) - Date.parse(rx.since) >= gap_days * 86400000) {
     return hold("gap");
   }
-  const same = kg === rx.kg && goal === rx.reps && regular.length === rx.sets;
-  const ready = tried.length === regular.length && tried.every(s => s.state === "done" && s.done.reps >= goal);
+  // A skipped set with a specific reason is not a failed attempt.
+  if (regular.some(s => !s.done && s.reason)) return hold("partial");
+  const loads = tried.map(s => loadOf(s.done, bodyweight) ?? (bodyweight ? 0 : null));
+  const ready = tried.length === regular.length && tried.every(s => judge(s, bodyweight) === "done");
+  // Bodyweight: the added load stays as planned. Weighted: the load every set reached.
+  const kg = bodyweight ? plannedKg : (ready ? Math.min(...loads) : plannedKg);
   const rir = tried.map(s => s.done.rir ?? block.rir ?? c.rir);
   const lowRir = rir.some(value => value !== undefined && value !== null && value < 2);
   const confirmedReserve = rir.every(value => Number.isInteger(value) && value >= 2);
   if (ready && lowRir) return hold("effort");
-  if (!same && rx.kg !== null) return hold("mixed");
-  // A skipped set with a specific reason is not a failed attempt.
-  if (regular.some(s => !s.done && s.reason)) return hold("partial");
+  const dims = value => ({kg: value.kg, reps: value.reps, sets: value.sets});
+  const changed = value => ["kg", "reps", "sets"].some(k => value[k] !== rx[k]) ? dims(rx) : null;
   if (ready) {
+    const same = kg === rx.kg && goal === rx.reps && regular.length === rx.sets;
+    const heavier = !bodyweight && rx.kg !== null && kg > rx.kg;
     const streak = (same ? rx.streak || 0 : 0) + 1;
     const jumpStreak = confirmedReserve ? (same ? rx.jump_streak || 0 : 0) + 1 : 0;
-    const base = {...rx, kg, streak, jump_streak: jumpStreak, misses: 0, why: "evidence", prev: null};
-    if (streak < exposures) return base;
-    const next = legacyStep(ex, base, {...block, sets: regular});
+    const base = {...rx, kg, reps: goal, sets: regular.length, streak, jump_streak: jumpStreak, misses: 0,
+      why: heavier ? "heavier" : "evidence", prev: null};
+    // Compound lifts progress after one clean session; isolation lifts wait for repeated evidence.
+    const need = ex.compound ? 1 : exposures;
+    if (streak < need) return {...base, prev: changed(base)};
+    const clean = {...block, sets: regular.map(s => ({...s, state: "done",
+      done: bodyweight ? s.done : {...s.done, kg}, planned: {...s.planned, reps: goal}}))};
+    const next = legacyStep(ex, base, clean);
     if (next.kg > kg && kg > 0 && (next.kg - kg) / kg > policy.max_load_jump) {
       // When equipment has no smaller increment, require repeated explicit reserve at the old load.
-      if (!ex.large_step_after_rir || jumpStreak < exposures) return {...base, why: "load_step"};
+      if (!ex.large_step_after_rir || jumpStreak < exposures) return {...base, why: heavier ? "heavier" : "load_step", prev: changed(base)};
       next.reps = lowerReps(ex.reps);
     }
-    return {...next, streak: 0, jump_streak: 0};
+    const out = {...next, streak: 0, jump_streak: 0};
+    return {...out, prev: changed(out)};
   }
   if (tried.length !== regular.length) return hold("partial");
+  if (!bodyweight && plannedKg !== null) {
+    // Went heavier than planned and missed: the planned load still stands.
+    if (loads.every(v => v >= plannedKg) && loads.some(v => v > plannedKg)) return hold("mixed");
+    // Went lighter than planned: a miss at the planned load; three in a row lowers it.
+    if (loads.some(v => v < plannedKg)) {
+      const misses = (rx.misses || 0) + 1;
+      const stepKg = ex.step_kg || ex.progress?.kg || 0;
+      const lower = Math.max(ex.min_kg ?? stepKg, round2(plannedKg - stepKg));
+      if (misses >= 3 && stepKg && lower < plannedKg) {
+        const out = {...rx, kg: lower, misses: 0, streak: 0, jump_streak: 0, why: "deload"};
+        return {...out, prev: changed(out)};
+      }
+      return {...rx, misses, streak: 0, jump_streak: 0, why: "under", prev: null};
+    }
+  }
   return {...legacyStep(ex, rx, {...block, sets: regular}), streak: 0};
 }
 
@@ -190,7 +229,8 @@ function replay(program, records, seed, through) {
     for (const block of record.blocks) {
       const id = block.exercise;
       let ex = program.exercises[id];
-      if (!ex || !block.sets?.length || !block.sets.some(s => s.done || s.reason) || (policy && block.added)) continue;
+      // Exercises added on the day still move that exercise's prescription when it is in the program (2026-12-14).
+      if (!ex || !block.sets?.length || !block.sets.some(s => s.done || s.reason)) continue;
       const pending = changes.slice(changeIndex).find(change => change.exercise === id);
       if (pending) ex = {...ex, sets: pending.from};
       // A second block of the same exercise in one session is extra volume, not a second exposure.
@@ -257,7 +297,7 @@ function okrProgress(okr, records, day) {
   }));
 }
 
-return {WHY, firstRx, legacyStep, step, replay, cap, lowerReps, loadOf, okrProgress};
+return {WHY, firstRx, legacyStep, step, replay, cap, lowerReps, loadOf, okrProgress, judge, performed};
 })();
 
 if (typeof module !== "undefined") {
