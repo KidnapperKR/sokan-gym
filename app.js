@@ -4,7 +4,7 @@ const program = globalThis.GYM_PROGRAM;
 const storageKey = "sokan.gym.web.v1";
 const coachKey = "sokan.gym.coach.v1";
 const schema = "sokan.gym.v2";
-const appRev = "0.9.0";
+const appRev = "0.10.0";
 const restSeconds = program.rest_seconds || 90;
 const app = document.querySelector("#app");
 const sheet = document.querySelector("#sheet");
@@ -184,12 +184,23 @@ function prettyDay(day) {
 // ---- 김계란's prescriptions: plan.json from the Mac (fetched fresh, kept for offline) or the copy built in ----
 
 function validPlan(plan) {
-  return Boolean(plan && (plan.v === 2 || (plan.v === 3 && plan.rev === program.rev)) && plan.rx && typeof plan.rx === "object" && !Number.isNaN(Date.parse(plan.generated_at)));
+  if (!plan || !(plan.v === 2 || ([3, 4].includes(plan.v) && plan.rev === program.rev)) ||
+      !plan.rx || typeof plan.rx !== "object" || !Number.isFinite(Date.parse(plan.generated_at))) return false;
+  if (plan.v !== 4) return true;
+  // A malformed update must not replace the last usable offline snapshot.
+  return Object.keys(program.exercises).every(id => {
+    const rx = plan.rx[id];
+    if (!rx || !Number.isInteger(rx.sets) || rx.sets < 1 || !Array.isArray(rx.targets) || rx.targets.length !== rx.sets) return false;
+    return rx.targets.every(target => target && Number.isInteger(target.reps) && target.reps > 0 &&
+      (target.kg === null || Number.isFinite(target.kg) && target.kg >= 0)) &&
+      rx.targets[0].kg === rx.kg && rx.targets[0].reps === rx.reps;
+  });
 }
 
 function newerPlan(a, b) {
   if (!validPlan(a)) return validPlan(b) ? b : null;
   if (!validPlan(b)) return a;
+  if (program.coach_policy?.version >= 4 && a.v !== b.v) return a.v > b.v ? a : b;
   return Date.parse(b.generated_at) > Date.parse(a.generated_at) ? b : a;
 }
 
@@ -226,6 +237,12 @@ function refreshCoach() {
 // A set with at least one rep is real training; a 0-rep attempt is not (shared with coach.js).
 function performed(set) {
   return GymCoach.performed(set);
+}
+
+function judgedState(block, set) {
+  const bodyweight = Boolean(block.bodyweight || program.exercises[block.exercise]?.bodyweight ||
+    Object.hasOwn(set.planned || {}, "added_kg") || Object.hasOwn(set.done || {}, "added_kg"));
+  return GymCoach.judge(set, bodyweight);
 }
 
 function strengthDone(record) {
@@ -286,30 +303,40 @@ function routineLabel(id) {
 // ---- targets: 김계란's prescription (Mac) → sessions this phone recorded since → this session ----
 
 const {lowerReps, loadOf, firstRx, WHY: whyText} = GymCoach;
-const upWhy = new Set(["up_kg", "up_reps", "up_sets"]);
-const downWhy = new Set(["lighter", "deload", "fewer_reps", "fewer_sets", "weekly"]);
+const upWhy = new Set(["up_kg", "up_reps", "up_sets", "rep_bridge", "actual"]);
+const downWhy = new Set(["lighter", "deload", "fewer_reps", "fewer_sets", "weekly", "backoff"]);
 
 function programWeek(day) {
   if (!program.start || day < program.start) return 0;
   return Math.floor(Math.round((Date.parse(day) - Date.parse(program.start)) / 86400000) / 7) + 1;
 }
 
+function fullBackupAvailable() {
+  const loads = state.backup_program_rev === program.rev ? state.backup_baseline : null;
+  const covered = coach?.v === 4 ? state.backup_plan_generated_at : state.backup_at;
+  return Boolean(loads && Object.keys(program.exercises).every(id => Object.hasOwn(loads, id)) &&
+    !state.backup_conflicts && Date.parse(covered) >= Date.parse(coach?.generated_at));
+}
+
 function prescription(id, day, excluded) {
   const ex = program.exercises[id];
   const local = liveRecords().filter(r => r.session_id !== excluded);
-  const v3 = coach?.v === 3;
+  const modern = coach?.v === 3 || coach?.v === 4;
   const loads = state.backup_program_rev === program.rev ? state.backup_baseline : null;
-  const snapshot = v3 && loads && state.backup_at && Date.parse(state.backup_at) >= Date.parse(coach.generated_at);
+  const snapshot = modern && fullBackupAvailable();
   const baseline = snapshot ? {...program, exercises: Object.fromEntries(Object.entries(program.exercises).map(
     ([key, item]) => [key, {...item, kg: loads[key] ?? null}]))} : program;
   let rx;
   if (snapshot || !coach) {
     rx = GymCoach.replay(baseline, local, null, day)[id] || firstRx(ex);
-  } else if (v3) {
+  } else if (modern) {
     const cutoff = Date.parse(coach.generated_at);
-    // Only replay new sessions beyond this snapshot. Edits of earlier sessions need a private backup.
-    const fresh = local.filter(r => r.rev === 1 && Date.parse(r.submitted_at || r.started_at) > cutoff);
-    const seed = Object.fromEntries(Object.entries(coach.rx).map(([key, item]) => [key,
+    // A snapshot cannot tell us whether it already contains an earlier workout or revision.
+    // With v4, use the latest revision of sessions started AND submitted after the cutoff.
+    // Older/late sessions remain saved locally and are resolved by importing the full backup.
+    const fresh = local.filter(r => Date.parse(r.submitted_at || r.started_at) > cutoff &&
+      (coach.v === 4 ? Date.parse(r.started_at) > cutoff : r.rev === 1));
+    const seed = Object.fromEntries(Object.entries(coach.rx).filter(([key]) => baseline.exercises[key]).map(([key, item]) => [key,
       {...firstRx(baseline.exercises[key]), ...item, why: "same"}]));
     rx = GymCoach.replay(baseline, fresh, seed, day)[id] || firstRx(ex);
   } else {
@@ -317,11 +344,11 @@ function prescription(id, day, excluded) {
     const since = seed?.[id]?.since ? Date.parse(seed[id].since) : -Infinity;
     rx = GymCoach.replay(baseline, local.filter(r => Date.parse(r.started_at) > since), seed, day)[id] || firstRx(ex);
   }
-  return GymCoach.cap(rx, v3 ? coach.week : null, id, day);
+  return GymCoach.cap(rx, modern ? coach.week : null, id, day);
 }
 
 function sourceOf(why) {
-  return why === "start" ? "program" : upWhy.has(why) ? "progress" : downWhy.has(why) ? "coach" : "history";
+  return why === "start" ? "program" : why === "actual" ? "history" : upWhy.has(why) ? "progress" : downWhy.has(why) ? "coach" : "history";
 }
 
 // What the Slack morning message also shows (gym_log.py target()).
@@ -329,12 +356,30 @@ function progressTarget(id, day, excluded) {
   const ex = program.exercises[id];
   const rx = prescription(id, day, excluded);
   const kg = rx.kg ?? null;
-  return {kg, reps: rx.reps, sets: rx.sets, range: ex.reps, why: rx.why, prev: rx.prev, source: kg === null ? null : sourceOf(rx.why)};
+  return {kg, reps: rx.reps, sets: rx.sets, range: ex.reps, why: rx.why, prev: rx.prev,
+    ...(Array.isArray(rx.targets) ? {targets: rx.targets} : {}), source: sourceOf(rx.why)};
+}
+
+function setTargets(target) {
+  return Array.from({length: target.sets}, (_, index) => target.targets?.[index] || {kg: target.kg, reps: target.reps});
+}
+
+function mixedTargets(target) {
+  return setTargets(target).some(set => set.kg !== target.kg || set.reps !== target.reps);
+}
+
+function doseText(target, bodyweight) {
+  if (!mixedTargets(target)) return target.sets + "×" + target.reps + " · " + weightText(target.kg, bodyweight);
+  // Keep the order explicit, even when several non-adjacent sets share the same prescription.
+  return setTargets(target).map((set, index) => (index + 1) + "세트 " + weightText(set.kg, bodyweight) + " × " + set.reps + "회").join("\n");
 }
 
 function changeText(target, bodyweight) {
   const prev = target.prev;
   if (!prev) return "";
+  if (mixedTargets(target) || mixedTargets(prev)) {
+    return doseText(prev, bodyweight).replaceAll("\n", " / ") + " → " + doseText(target, bodyweight).replaceAll("\n", " / ");
+  }
   const parts = [];
   if (prev.kg !== target.kg) parts.push(weightText(prev.kg, bodyweight) + "→" + weightText(target.kg, bodyweight));
   if (prev.reps !== target.reps) parts.push(prev.reps + "→" + target.reps + "회");
@@ -345,31 +390,40 @@ function changeText(target, bodyweight) {
 function makeBlock(options, selected, day, sessionId) {
   const ex = program.exercises[selected];
   const goal = progressTarget(selected, day, sessionId);
-  const planned = {kg: ex.bodyweight ? null : goal.kg, reps: goal.reps};
-  if (ex.bodyweight && goal.kg !== null) planned.added_kg = goal.kg;
-  if (typeof ex.reps === "string") planned.range = ex.reps;
-  if (goal.kg !== null && goal.source) planned.kg_source = goal.source;
   return {
     exercise: selected, label: ex.label, options, bodyweight: Boolean(ex.bodyweight),
-    sets: Array.from({length: goal.sets || ex.sets}, (_, index) => ({n: index + 1, planned: {...planned}, state: "skipped", done: null}))
+    ...(program.coach_policy?.version >= 4 ? {fixed_targets: true, coach_note: whyText[goal.why]} : {}),
+    sets: setTargets(goal).map((set, index) => ({n: index + 1,
+      planned: plannedFrom({...set, range: typeof ex.reps === "string" ? ex.reps : undefined, source: goal.source}, Boolean(ex.bodyweight)),
+      state: "skipped", done: null}))
   };
 }
 
 // A set's goal was fixed when the block was made; a load still missing then (no plan yet) is filled from the plan now.
 function targetFor(block, j, record) {
-  const planned = block.sets[j].planned;
+  const item = block.sets[j];
+  const planned = item.planned;
   const own = block.bodyweight ? planned.added_kg ?? null : planned.kg ?? null;
-  const fresh = own === null && program.exercises[block.exercise] ? progressTarget(block.exercise, record.date, record.session_id) : null;
-  const target = own !== null ? {kg: own, reps: lowerReps(planned.reps), source: planned.kg_source || "program"} :
-    {kg: fresh?.kg ?? null, reps: lowerReps(planned.reps), source: fresh?.source ?? null};
+  const fixed = block.fixed_targets && (block.bodyweight || item.done);
+  const fresh = own === null && !fixed && program.exercises[block.exercise] ? progressTarget(block.exercise, record.date, record.session_id) : null;
+  const target = own !== null || fixed ? {kg: own, reps: lowerReps(planned.reps), source: planned.kg_source || (own === null ? null : "program")} :
+    {kg: fresh ? (setTargets(fresh)[j] || fresh).kg : null, reps: lowerReps(planned.reps), source: fresh?.source ?? null};
   const range = planned.range || (typeof planned.reps === "string" ? planned.reps : null);
   if (range) target.range = range;
+  // The v4 prescription already specifies the weight for each working set. Earlier actuals
+  // remain available in the editor and log; only genuinely unknown weights use an earlier set.
+  if (block.fixed_targets && !itemCanReuseLoad(block, j)) return target;
   for (let k = j - 1; k >= 0; k--) {
     const kg = loadOf(block.sets[k].done, block.bodyweight);
     if (kg !== null && block.sets[k].role !== "warmup") return {...target, kg, source: "session",
       reason: block.sets[k].reason === "equipment" && kg !== target.kg ? "equipment" : undefined};
   }
   return target;
+}
+
+function itemCanReuseLoad(block, index) {
+  const item = block.sets[index];
+  return !item.done && !block.bodyweight && item.planned.kg === null;
 }
 
 function plannedFrom(target, bodyweight) {
@@ -381,7 +435,7 @@ function plannedFrom(target, bodyweight) {
 }
 
 function weightText(kg, bodyweight) {
-  return bodyweight ? (kg == null ? "맨몸" : "맨몸 +" + kg + "kg") : (kg == null ? "무게 미정" : kg + "kg");
+  return bodyweight ? (kg == null || kg === 0 ? "맨몸" : "맨몸 +" + kg + "kg") : (kg == null ? "무게 미정" : kg + "kg");
 }
 
 function setText(value, bodyweight) {
@@ -626,7 +680,7 @@ function setEditor(i, j, mode = "done") {
   const item = block.sets[j];
   const target = targetFor(block, j, state.draft.record);
   const failing = mode === "fail";
-  const current = item.done && (failing ? item.state === "failed" : item.state === "done") ? item.done : null;
+  const current = item.done;
   const kgSeed = item.done ? loadOf(item.done, block.bodyweight) : target.kg;
   const kg = numberInput(kgSeed, "any", 1000000);
   // Fractional loads can be typed. The +/- controls move by 0.5 kg (bodyweight additions by 1.25).
@@ -699,7 +753,9 @@ function renderBlock(block, i) {
     title.append(node("p", "주로 " + main.join(" · ") + (helpers.length ? "\n함께 " + helpers.join(" · ") : ""), {className: "muscles"}));
   }
   const record = state.draft.record;
-  if (ex) {
+  if (block.fixed_targets) {
+    title.append(node("p", "김계란: " + (block.coach_note || "운동 시작 때 정한 세트별 목표"), {className: "coach-note"}));
+  } else if (ex) {
     const goal = progressTarget(block.exercise, record.date, record.session_id);
     const change = changeText(goal, block.bodyweight);
     title.append(node("p", "김계란: " + whyText[goal.why] + (change ? " (" + change + ")" : ""), {className: "coach-note"}));
@@ -711,7 +767,7 @@ function renderBlock(block, i) {
   const history = exerciseHistory(block.exercise, record.session_id);
   if (history.length) {
     const previous = history[0];
-    const entries = previous.block.sets.filter(s => s.state !== "skipped").map(s => setText(s.done, block.bodyweight) + (s.state === "failed" ? " (실패)" : ""));
+    const entries = previous.block.sets.filter(s => s.done).map(s => setText(s.done, block.bodyweight) + (judgedState(previous.block, s) === "failed" ? " (실패)" : ""));
     section.append(node("p", "지난번 " + previous.date + " · " + entries.join(" / "), {className: "muted"}));
   }
   const controls = node("div", null, {className: "actions"});
@@ -776,18 +832,19 @@ function renderBlock(block, i) {
     section.append(field("종목 바꾸기", select));
   }
   block.sets.forEach((item, j) => {
-    const target = item.state === "skipped" ? targetFor(block, j, record) :
+    const status = judgedState(block, item);
+    const target = status === "skipped" ? targetFor(block, j, record) :
       {kg: block.bodyweight ? item.planned.added_kg ?? null : item.planned.kg, reps: lowerReps(item.planned.reps),
         range: item.planned.range, source: item.planned.kg_source};
     const row = node("div", null, {className: "set"});
-    row.dataset.state = item.state;
+    row.dataset.state = status;
     const goal = needsInput(block, target) ? target.reps + "회 · 무게 미정" : weightText(target.kg, block.bodyweight) + " × " + target.reps;
     let main;
     let hint;
-    if (item.state === "done") {
+    if (status === "done") {
       main = item.n + "세트 · " + setText(item.done, block.bodyweight);
       hint = "완료 · 목표 " + goal;
-    } else if (item.state === "failed") {
+    } else if (status === "failed") {
       main = item.n + "세트 · " + (item.done.reps === 0 ? "0회 · " : "실패 · ") + setText(item.done, block.bodyweight);
       hint = "목표 " + goal;
     } else if (needsInput(block, target)) {
@@ -798,10 +855,10 @@ function renderBlock(block, i) {
       hint = (target.source ? sourceText[target.source] : "맨몸") + (target.range ? " · " + rangeText(target.range) : "");
     }
     if (item.extra) main = "추가 " + main;
-    const details = button(main, () => setEditor(i, j, item.state === "failed" ? "fail" : "done"), "set-main");
+    const details = button(main, () => setEditor(i, j, status === "failed" ? "fail" : "done"), "set-main");
     details.append(node("small", hint));
-    const recorded = item.state !== "skipped";
-    const check = button(item.state === "done" ? "✓" : recorded ? "↺" : "", () => {
+    const recorded = status !== "skipped";
+    const check = button(status === "done" ? "✓" : recorded ? "↺" : "", () => {
       if (recorded) setResult(i, j, null);
       else if (needsInput(block, target)) setEditor(i, j, "done");
       else {
@@ -811,8 +868,8 @@ function renderBlock(block, i) {
       }
     }, "check");
     check.setAttribute("aria-label", block.label + " " + item.n + "세트 " + (recorded ? "해제" : "체크"));
-    check.setAttribute("aria-pressed", String(item.state === "done"));
-    const fail = button(item.state === "failed" ? "✕" : "실패", () => setEditor(i, j, "fail"), "fail");
+    check.setAttribute("aria-pressed", String(status === "done"));
+    const fail = button(status === "failed" ? "✕" : "실패", () => setEditor(i, j, "fail"), "fail");
     fail.setAttribute("aria-label", block.label + " " + item.n + "세트 실패");
     row.append(details, check, fail);
     section.append(row);
@@ -1007,7 +1064,7 @@ function runSummary(run) {
 
 function finishSheet() {
   const {record, run} = state.draft;
-  const sets = record.blocks.flatMap(block => block.sets);
+  const sets = record.blocks.flatMap(block => (block.sets || []).map(set => ({...set, state: judgedState(block, set)})));
   const count = test => sets.filter(test).length;
   clearUndo();
   openSheet("운동 끝내기");
@@ -1065,6 +1122,7 @@ function finishSheet() {
     const blocks = record.blocks.map(block => ({
       exercise: block.exercise, label: block.label,
       ...(block.added ? {added: true} : {}),
+      ...(block.fixed_targets ? {fixed_targets: true} : {}),
       ...(block.rir === undefined ? {} : {rir: block.rir}),
       ...(block.discomfort ? {discomfort: block.discomfort} : {}),
       ...(block.note ? {note: block.note} : {}),
@@ -1148,7 +1206,10 @@ function forgetSessions(ids) {
   const recent = Object.fromEntries(Object.entries(state.recent).filter(([, r]) => keep(r)));
   const outbox = Object.fromEntries(Object.entries(state.outbox).filter(([, e]) => keep(e.record)));
   const draft = state.draft && !keep(state.draft.record) ? null : state.draft;
-  return commit({...state, draft, outbox, recent});
+  // Removing a real local record breaks the claim that the device still has the full Mac history.
+  // Keep the numeric public seed available until a complete private backup is imported again.
+  const losesHistory = Object.values(state.recent).some(r => !keep(r) && !isTest(r));
+  return commit({...state, draft, outbox, recent, ...(losesHistory ? {backup_conflicts: true} : {})});
 }
 
 function forgetRecent(record) {
@@ -1169,9 +1230,9 @@ function recordSummary(record) {
   if (record.status === "void") return "취소한 기록";
   if (record.kind === "run") return "";
   if (record.status === "completion_only") return "운동했음만 기록";
-  const sets = record.blocks.flatMap(block => block.sets || []);
-  const done = sets.filter(set => set.state === "done").length;
-  const failed = sets.filter(set => set.state === "failed").length;
+  const states = record.blocks.flatMap(block => (block.sets || []).map(set => judgedState(block, set)));
+  const done = states.filter(status => status === "done").length;
+  const failed = states.filter(status => status === "failed").length;
   return "완료 " + done + "세트" + (failed ? " · 실패 " + failed : "") + (record.feeling ? " · " + record.feeling : "");
 }
 
@@ -1229,8 +1290,12 @@ function renderPrivateSync() {
       const next = {...state, recent: {...state.recent}, outbox: {...state.outbox}, acknowledged: {...(state.acknowledged || {})}};
       let count = 0;
       let confirmed = 0;
+      let conflicts = 0;
       for (const r of backup.records) {
-        if (!r || typeof r.session_id !== "string" || !Number.isInteger(r.rev) || !Array.isArray(r.blocks) || typeof r.started_at !== "string") continue;
+        if (!r || typeof r.session_id !== "string" || !Number.isInteger(r.rev) || !Array.isArray(r.blocks) || typeof r.started_at !== "string") {
+          conflicts++;
+          continue;
+        }
         const id = entryId(r);
         if (next.outbox[id] && JSON.stringify(canonical(next.outbox[id].record)) === JSON.stringify(canonical(r))) {
           delete next.outbox[id];
@@ -1239,15 +1304,18 @@ function renderPrivateSync() {
         }
         const old = next.recent[r.session_id];
         if (!old || old.rev < r.rev) { next.recent[r.session_id] = r; count++; }
+        else if (old.rev === r.rev && JSON.stringify(canonical(old)) !== JSON.stringify(canonical(r))) conflicts++;
       }
       for (const key of ["rest_settings", "favorites", "custom_exercises", "exercise_notes"]) {
         const remote = backup.settings[key];
         next[key] = {...(remote && typeof remote === "object" && !Array.isArray(remote) ? remote : {}), ...(state[key] || {})};
       }
       if (Number.isFinite(Date.parse(backup.exported_at)) &&
-          (!state.backup_at || Date.parse(backup.exported_at) > Date.parse(state.backup_at))) {
+          (!state.backup_at || Date.parse(backup.exported_at) >= Date.parse(state.backup_at))) {
         next.backup_at = backup.exported_at;
         next.backup_program_rev = backup.program_rev;
+        next.backup_plan_generated_at = Number.isFinite(Date.parse(backup.plan_generated_at)) ? backup.plan_generated_at : null;
+        next.backup_conflicts = conflicts;
         const body = backup.body_composition_goal;
         const drop = body?.fat_percentage_point_drop;
         const loss = body?.max_skeletal_muscle_loss_kg;
@@ -1262,13 +1330,9 @@ function renderPrivateSync() {
             (value === null || Number.isFinite(value) && value >= 0)));
       }
       if (!commit(next)) return;
-      output.textContent = "기록 " + count + "개와 없는 설정을 가져왔어요. Mac 반영 " + confirmed + "건 확인.";
-      const goals = app.querySelector(".okr");
-      if (goals) {
-        const expanded = goals.querySelector("details").open;
-        goals.replaceWith(okrCard(dayString()));
-        app.querySelector(".okr details").open = expanded;
-      }
+      render();
+      flash("기록 " + count + "개와 없는 설정을 가져왔어요. Mac 반영 " + confirmed + "건 확인." +
+        (conflicts ? " 같은 버전의 다른 내용 " + conflicts + "건은 이 기기 기록을 보존했어요." : ""));
     } catch (error) { output.textContent = "가져오지 못했어요. iCloud의 운동 백업 파일을 확인해 주세요."; }
   });
   panel.append(field("운동 백업 파일", input), output);
@@ -1349,15 +1413,18 @@ function renderCoach() {
   const section = card(null, "settings");
   const box = more("김계란 처방 전체");
   const day = dayString();
-  box.append(node("p", "운동을 기록할 때마다 김계란이 다음 무게·횟수·세트를 조정해요. 다 해내면 올리고, 조금 모자라면 그대로, 많이 모자라면 낮춰요." +
+  box.append(node("p", "운동 기록에서 다음 세트별 무게·횟수를 계산해요. 성공하면 무게나 횟수를 올려 보고, 기구·회복 상태와 미수행 이유에 따라 조정해요." +
     (coach ? " 마지막 조정: " + prettyDay(dayString(new Date(coach.generated_at))) + " " + seoulTime.format(new Date(coach.generated_at)) : ""), {className: "muted"}));
+  if (coach?.v === 4 && !fullBackupAvailable()) {
+    box.append(node("p", "Mac 처방과 그 이후 이 기기에서 시작한 운동으로 계산 중이에요. 이전 운동의 정정·늦은 수집과 다른 기기의 기록까지 일치시키려면 최신 운동 백업을 가져오세요.", {className: "muted"}));
+  }
   const list = node("ul", null, {className: "preview"});
   for (const [id, ex] of Object.entries(program.exercises)) {
     const target = progressTarget(id, day, null);
     const item = node("li", null);
     const text = node("span", null, {className: "what"});
     text.append(node("span", ex.label, {className: "name"}), node("span", whyText[target.why], {className: "muscles"}));
-    item.append(text, node("span", target.sets + "×" + target.reps + " · " + weightText(target.kg, Boolean(ex.bodyweight)), {className: "dose"}));
+    item.append(text, node("span", doseText(target, Boolean(ex.bodyweight)), {className: "dose"}));
     list.append(item);
   }
   box.append(list);
@@ -1385,7 +1452,6 @@ function routinePreview(routine, day) {
   for (const options of routine.blocks) {
     const ex = program.exercises[options[0]];
     const target = progressTarget(options[0], day, null);
-    const load = ex.bodyweight ? weightText(target.kg, true) : target.kg === null ? "무게 미정" : target.kg + "kg";
     const item = node("li", null);
     const figure = bodyFigure(ex, "best");
     const text = node("span", null, {className: "what"});
@@ -1393,7 +1459,7 @@ function routinePreview(routine, day) {
     if (muscleText(ex)) text.append(node("span", muscleText(ex), {className: "muscles"}));
     if (figure) item.append(figure);
     item.append(text,
-      node("span", target.sets + "×" + target.reps + " · " + load + (upWhy.has(target.why) ? " ↑" : downWhy.has(target.why) ? " ↓" : ""), {className: "dose"}));
+      node("span", doseText(target, Boolean(ex.bodyweight)) + (upWhy.has(target.why) ? " ↑" : downWhy.has(target.why) ? " ↓" : ""), {className: "dose"}));
     list.append(item);
   }
   return list;

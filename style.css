@@ -63,7 +63,7 @@ button:active { transform: scale(.98); }
 .preview .what { flex: 1; min-width: 0; display: grid; }
 .preview .name { font-weight: 600; }
 .preview .muscles { font-size: .8rem; color: var(--muted); }
-.preview .dose { font-variant-numeric: tabular-nums; white-space: nowrap; color: var(--muted); }
+.preview .dose { font-variant-numeric: tabular-nums; white-space: pre-line; text-align: right; max-width: 58%; color: var(--muted); }
 .preview .body-figure { flex: none; width: 3.6rem; height: 3.6rem; padding: .2rem; border-radius: 12px; background: var(--soft); }
 
 /* Muscle figures: worked muscles solid ink, helpers mid grey, the rest of the body a faint outline */
