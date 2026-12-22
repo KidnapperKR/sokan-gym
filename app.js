@@ -947,6 +947,12 @@ function entryId(record) {
   return record.session_id + "-r" + record.rev;
 }
 
+function canonical(value) {
+  if (Array.isArray(value)) return value.map(canonical);
+  if (value && typeof value === "object") return Object.fromEntries(Object.keys(value).sort().map(k => [k, canonical(value[k])]));
+  return value;
+}
+
 function fileName(record) {
   return record.date + "T" + seoulTime.format(new Date(record.started_at)).replace(":", "") + "_" + entryId(record) + ".json";
 }
@@ -1018,6 +1024,7 @@ function finishSheet() {
     editDraft(draft => { draft.record.note = value; }, false);
   });
   sheet.append(node("p", summary, {className: "summary"}));
+  if (record.date !== dayString()) sheet.append(node("p", "이 운동은 " + prettyDay(record.date) + " 기록으로 저장돼요. 정확한 종료 시각은 확인할 수 없어요.", {className: "muted"}));
   if (record.kind === "strength" && run.enabled) sheet.append(node("p", runSummary(run), {className: "muted"}));
   sheet.append(field("메모 (선택)", note));
   const feeling = node("select", null);
@@ -1079,8 +1086,14 @@ function finishSheet() {
     const exercise_settings = Object.fromEntries(["rest_settings", "favorites", "custom_exercises", "exercise_notes"].map(k => [k, state[k] || {}]));
     const recordedRecovery = Object.fromEntries(Object.entries(inputs)
       .filter(([, input]) => input.value).map(([key, input]) => [key, input.value]));
+    // A late finish is a submission time, not evidence of when the workout ended.
+    // Retain the last recorded set event as a lower bound, explicitly marked uncertain.
+    const delayed = !record.ended_at && record.date !== dayString();
+    const events = (record.events || []).map(e => Date.parse(e.at)).filter(t => Number.isFinite(t) && t >= Date.parse(record.started_at) && t <= Date.now());
+    const lastActivity = events.length ? Math.max(...events) : Date.parse(record.started_at);
     const entry = queueRecord({...record, schema, recovery: recordedRecovery, feeling: feeling.value, note: note.value, blocks, exercise_settings,
-      ended_at: record.ended_at || time, submitted_at: time});
+      ended_at: record.ended_at || (delayed ? stamp(new Date(lastActivity)) : time),
+      ...(delayed ? {end_time_estimate: events.length ? "last_recorded_event" : "unknown"} : {}), submitted_at: time});
     if (entry) handoff(entry, mode);
   }
   actions(sheet, button("저장하고 Mac으로 보내기", () => save("text"), "primary"), button("돌아가기", () => sheet.close()));
@@ -1213,10 +1226,17 @@ function renderPrivateSync() {
       if (!file || file.size > 10 * 1024 * 1024) throw new Error("파일을 확인해 주세요.");
       const backup = JSON.parse(await file.text());
       if (backup.schema !== "sokan.gym.backup.v1" || !Array.isArray(backup.records) || !backup.settings || typeof backup.settings !== "object") throw new Error("운동 백업 파일이 아니에요.");
-      const next = {...state, recent: {...state.recent}};
+      const next = {...state, recent: {...state.recent}, outbox: {...state.outbox}, acknowledged: {...(state.acknowledged || {})}};
       let count = 0;
+      let confirmed = 0;
       for (const r of backup.records) {
         if (!r || typeof r.session_id !== "string" || !Number.isInteger(r.rev) || !Array.isArray(r.blocks) || typeof r.started_at !== "string") continue;
+        const id = entryId(r);
+        if (next.outbox[id] && JSON.stringify(canonical(next.outbox[id].record)) === JSON.stringify(canonical(r))) {
+          delete next.outbox[id];
+          next.acknowledged[id] = true;
+          confirmed++;
+        }
         const old = next.recent[r.session_id];
         if (!old || old.rev < r.rev) { next.recent[r.session_id] = r; count++; }
       }
@@ -1242,7 +1262,7 @@ function renderPrivateSync() {
             (value === null || Number.isFinite(value) && value >= 0)));
       }
       if (!commit(next)) return;
-      output.textContent = "기록 " + count + "개와 없는 설정을 가져왔어요.";
+      output.textContent = "기록 " + count + "개와 없는 설정을 가져왔어요. Mac 반영 " + confirmed + "건 확인.";
       const goals = app.querySelector(".okr");
       if (goals) {
         const expanded = goals.querySelector("details").open;
@@ -1263,14 +1283,15 @@ function renderPending() {
   // Test records wait in the cleanup card instead of asking to be sent.
   const pending = Object.values(state.outbox).filter(entry => !isTest(entry.record)).reverse();
   if (!pending.length) return;
-  const section = card("Mac으로 보냈나요?", "pending");
-  section.append(node("p", "단축어에서 ‘SOKAN 운동 파일 저장됨’ 알림을 봤다면 ‘보냈어요’를 눌러 주세요.", {className: "muted"}));
+  const section = card("Mac 반영 확인 대기", "pending");
+  section.append(node("p", "단축어 저장은 Mac 반영과 달라요. Mac이 만든 운동 백업을 가져오면 반영 여부를 확인할 수 있어요.", {className: "muted"}));
   for (const entry of pending) {
     const line = node("div", null, {className: "entry"});
     line.append(node("p", recordTitle(entry.record), {className: "entry-title"}));
-    actions(line, button("보냈어요 ✓", () => {
+    if (entry.handoff_confirmed) line.append(node("p", "iCloud 파일 저장 확인 · Mac 반영 확인 대기", {className: "muted"}));
+    actions(line, button("파일 저장 확인 ✓", () => {
       const outbox = {...state.outbox};
-      delete outbox[entryId(entry.record)];
+      outbox[entryId(entry.record)] = {...entry, handoff_confirmed: true};
       if (commit({...state, outbox})) render();
     }, "primary"), button("다시 보내기", () => handoff(entry, "text")));
     line.append(sendMenu(mode => handoff(entry, mode)));
@@ -1286,7 +1307,7 @@ function renderHistory() {
   list.append(node("summary", "최근 기록"));
   for (const record of recent.slice(0, 30)) {
     const line = node("div", null, {className: "entry"});
-    const sent = state.outbox[entryId(record)] ? "아직 Mac으로 안 보냄" : "Mac으로 보냄 ✓";
+    const sent = state.outbox[entryId(record)] ? "Mac 반영 확인 대기" : (state.acknowledged?.[entryId(record)] ? "Mac 반영 확인됨" : "Mac 반영 여부 미확인");
     line.append(node("p", recordTitle(record), {className: "entry-title"}),
       node("p", (isTest(record) ? "테스트 기록 · " : "") + sent, {className: "muted"}));
     if (!state.draft) {
@@ -1443,6 +1464,7 @@ function render() {
     if (restingDraft || (record.date !== seenDate && activeDraftOnDay !== seenDate)) {
       const section = card("하던 운동 (" + startTime + " 시작)");
       section.append(node("p", prettyDay(record.date) + " · " + title));
+      if (record.date !== seenDate) section.append(node("p", "아직 Mac에 보내지 않은 운동이에요. 마치고 보내면 운동한 날짜로 반영돼요.", {className: "muted"}));
       actions(section, button("이어서", () => {
         restingDraft = false;
         activeDraftOnDay = seenDate;
