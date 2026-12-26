@@ -286,8 +286,10 @@ function todayCard(day) {
   const used = new Set(done.map(r => r.routine));
   const routine = program.routines.find(r => !used.has(r.id)) || program.routines[done.length % program.routines.length];
   let makeup = null;
-  let rest = (override?.rest_days?.includes(weekday) ?? false) || (weekday === program.makeup.on && program.makeup.enabled === false);
-  if (!rest && weekday === program.makeup.on) {
+  // A Saturday named in this week's override is a normal training day, not a Friday makeup.
+  const saturday = weekday === program.makeup.on && !override?.days?.includes(weekday);
+  let rest = (override?.rest_days?.includes(weekday) ?? false) || (saturday && program.makeup.enabled === false);
+  if (!rest && saturday) {
     const target = dayShift(day, program.makeup.from - weekday);
     if (days.includes(program.makeup.from) && done.length < weeklyTarget &&
       !done.some(r => r.date === target) && !records.some(r => r.makeup_for === target)) makeup = target;
