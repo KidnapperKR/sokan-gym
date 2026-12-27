@@ -1318,15 +1318,9 @@ function renderPrivateSync() {
         next.backup_program_rev = backup.program_rev;
         next.backup_plan_generated_at = Number.isFinite(Date.parse(backup.plan_generated_at)) ? backup.plan_generated_at : null;
         next.backup_conflicts = conflicts;
-        const body = backup.body_composition_goal;
-        const drop = body?.fat_percentage_point_drop;
-        const loss = body?.max_skeletal_muscle_loss_kg;
-        if ([drop?.["3"], drop?.["6"], loss].every(x => Number.isFinite(x) && x >= 0 && x <= 10)) {
-          next.body_composition_goal = {fat_percentage_point_drop: {"3": drop["3"], "6": drop["6"]},
-            max_skeletal_muscle_loss_kg: loss};
-        } else {
-          delete next.body_composition_goal;
-        }
+        const body = readBodyGoal(backup.body_composition_goal);
+        if (body) next.body_composition_goal = body;
+        else delete next.body_composition_goal;
         next.backup_baseline = Object.fromEntries(Object.entries(backup.baseline_loads || {})
           .filter(([key, value]) => Object.hasOwn(program.exercises, key) &&
             (value === null || Number.isFinite(value) && value >= 0)));
@@ -1472,6 +1466,23 @@ function programPhase(day) {
   return programWeek(day) + "주차 · 김계란이 기록대로 무게를 조정해요";
 }
 
+function readBodyGoal(body) {
+  const valid = (value, max) => Number.isFinite(value) && value > 0 && value <= max;
+  const periods = ["3", "6"];
+  if (periods.every(key => valid(body?.[key]?.fat_percent, 100) &&
+      valid(body?.[key]?.skeletal_muscle_kg, 500))) {
+    return Object.fromEntries(periods.map(key => [key, {
+      fat_percent: body[key].fat_percent,
+      skeletal_muscle_kg: body[key].skeletal_muscle_kg
+    }]));
+  }
+  const drop = body?.fat_percentage_point_drop;
+  const loss = body?.max_skeletal_muscle_loss_kg;
+  if ([drop?.["3"], drop?.["6"], loss].every(x => Number.isFinite(x) && x >= 0 && x <= 10)) {
+    return {fat_percentage_point_drop: {"3": drop["3"], "6": drop["6"]}, max_skeletal_muscle_loss_kg: loss};
+  }
+}
+
 function okrCard(day) {
   const okr = program.okr;
   if (!okr?.periods.length) return;
@@ -1480,7 +1491,18 @@ function okrCard(day) {
   panel.append(node("p", "상체 A·B의 어깨 운동부터 기록해 보세요. " +
     "아래는 기간 목표예요. 오늘 할 무게와 횟수는 위 운동 카드에 있어요.", {className: "muted"}));
   const records = liveRecords();
+  const body = readBodyGoal(program.okr.body_composition ??
+    (state.backup_program_rev === program.rev ? state.body_composition_goal : undefined));
   for (const period of GymCoach.okrProgress(okr, records, day)) {
+    const goal = body?.[period.months];
+    const muscleAction = period.months === 3 ? "달성" : "유지";
+    panel.append(node("h3", period.months + "개월 · " + period.end + "까지" +
+      (period.objective ? " · " + period.objective : "")));
+    if (goal) panel.append(node("p", "체지방률 " + goal.fat_percent + "% 달성 · 골격근량 " +
+      goal.skeletal_muscle_kg + "kg " + muscleAction));
+    if (period.training_result) {
+      panel.append(node("p", period.training_result + (period.targets.length ? "" : " · 세부 기준 확정 대기")));
+    }
     const list = node("ul", null, {className: "okr-targets"});
     for (const target of period.targets) {
       const label = program.exercises[target.exercise].label;
@@ -1500,17 +1522,16 @@ function okrCard(day) {
       }
       list.append(item);
     }
-    panel.append(node("h3", period.months + "개월 · " + period.end + "까지"), list);
+    if (period.targets.length) panel.append(list);
   }
   panel.append(node("p", "머신 표시 중량과 덤벨 한 손 중량을 각각 기록해요. 두 종목 중 하나를 선택해도 돼요. " +
     "평소 주는 근력 4회 달성률 " + okr.attendance_percent + "%, 바쁜 주는 2회가 기준이에요.", {className: "muted"}));
   panel.append(node("p", "같은 옷으로 어깨 핏을 4주마다 비교해요. 인바디는 처음과 6주마다 같은 조건에서 확인해요.", {className: "muted"}));
-  const body = state.backup_program_rev === program.rev && state.body_composition_goal;
-  if (body) {
+  if (body?.fat_percentage_point_drop) {
     const drops = body.fat_percentage_point_drop;
     panel.append(node("p", "인바디 잠정 목표 · 체지방률 3개월 −" + drops["3"] + "%p, 6개월 −" +
       drops["6"] + "%p. 골격근량 감소 " + body.max_skeletal_muscle_loss_kg + "kg 이내.", {className: "muted"}));
-  } else {
+  } else if (!body) {
     panel.append(node("p", "개인 인바디 목표는 운동 백업을 가져오면 표시돼요.", {className: "muted"}));
   }
   section.append(panel);
