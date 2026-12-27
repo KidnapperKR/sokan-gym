@@ -140,3 +140,6 @@ dialog::backdrop { background: #000a; }
 .okr-targets li { display: flex; flex-wrap: wrap; justify-content: space-between; gap: .15rem .6rem;
   padding: .4rem 0; border-bottom: 1px solid var(--line); }
 .okr-targets small { flex-basis: 100%; color: var(--muted); }
+
+/* execution cue of an exercise (gym-program.json `cue`) */
+.cue { margin: 4px 0 0; font-size: 0.9rem; line-height: 1.45; }

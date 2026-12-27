@@ -4,7 +4,7 @@ const program = globalThis.GYM_PROGRAM;
 const storageKey = "sokan.gym.web.v1";
 const coachKey = "sokan.gym.coach.v1";
 const schema = "sokan.gym.v2";
-const appRev = "0.10.0";
+const appRev = "0.11.0";
 const restSeconds = program.rest_seconds || 90;
 const app = document.querySelector("#app");
 const sheet = document.querySelector("#sheet");
@@ -305,8 +305,8 @@ function routineLabel(id) {
 // ---- targets: 김계란's prescription (Mac) → sessions this phone recorded since → this session ----
 
 const {lowerReps, loadOf, firstRx, WHY: whyText} = GymCoach;
-const upWhy = new Set(["up_kg", "up_reps", "up_sets", "rep_bridge", "actual"]);
-const downWhy = new Set(["lighter", "deload", "fewer_reps", "fewer_sets", "weekly", "backoff"]);
+const upWhy = new Set(["up_kg", "up_reps", "up_sets", "rep_bridge", "actual", "in_range", "next_move", "new_move"]);
+const downWhy = new Set(["lighter", "deload", "fewer_reps", "fewer_sets", "weekly", "backoff", "undo_raise", "plateau", "form_lower", "prev_move"]);
 
 function programWeek(day) {
   if (!program.start || day < program.start) return 0;
@@ -362,6 +362,11 @@ function progressTarget(id, day, excluded) {
     ...(Array.isArray(rx.targets) ? {targets: rx.targets} : {}), source: sourceOf(rx.why)};
 }
 
+// A ladder slot opens on its current variant (computed from the records); other slots on their first option.
+function defaultOption(options, day, sessionId = null) {
+  return GymCoach.pick(options, id => program.exercises[id]?.ladder && prescription(id, day, sessionId).current);
+}
+
 function setTargets(target) {
   return Array.from({length: target.sets}, (_, index) => target.targets?.[index] || {kg: target.kg, reps: target.reps});
 }
@@ -374,6 +379,12 @@ function doseText(target, bodyweight) {
   if (!mixedTargets(target)) return target.sets + "×" + target.reps + " · " + weightText(target.kg, bodyweight);
   // Keep the order explicit, even when several non-adjacent sets share the same prescription.
   return setTargets(target).map((set, index) => (index + 1) + "세트 " + weightText(set.kg, bodyweight) + " × " + set.reps + "회").join("\n");
+}
+
+// Before its first record an exercise has no load on purpose: say what to do instead of "not set".
+function plannedDose(ex, target) {
+  return ex.first_day && !ex.bodyweight && target.kg === null ? target.sets + "×" + target.reps + " · 첫날 무게 찾기" :
+    doseText(target, Boolean(ex.bodyweight));
 }
 
 function changeText(target, bodyweight) {
@@ -396,7 +407,7 @@ function makeBlock(options, selected, day, sessionId) {
     exercise: selected, label: ex.label, options, bodyweight: Boolean(ex.bodyweight),
     ...(program.coach_policy?.version >= 4 ? {fixed_targets: true, coach_note: whyText[goal.why]} : {}),
     sets: setTargets(goal).map((set, index) => ({n: index + 1,
-      planned: plannedFrom({...set, range: typeof ex.reps === "string" ? ex.reps : undefined, source: goal.source}, Boolean(ex.bodyweight)),
+      planned: plannedFrom({...set, range: typeof ex.reps === "string" && !(ex.strategy && set.reps > Number(ex.reps.split("-")[1])) ? ex.reps : undefined, source: goal.source}, Boolean(ex.bodyweight)),
       state: "skipped", done: null}))
   };
 }
@@ -417,6 +428,11 @@ function targetFor(block, j, record) {
   if (block.fixed_targets && !itemCanReuseLoad(block, j)) return target;
   for (let k = j - 1; k >= 0; k--) {
     const kg = loadOf(block.sets[k].done, block.bodyweight);
+    if (kg !== null && block.sets[k].role !== "warmup" && program.exercises[block.exercise]?.strategy === "double") {
+      // First-day search: the previous set decides whether the next one goes a step up or down.
+      const next = GymCoach.calibrate(program.exercises[block.exercise], block.sets[k].done, block.sets[k].reason === "form");
+      if (next !== null) return {...target, kg: next, source: "session", search: Math.sign(next - kg)};
+    }
     if (kg !== null && block.sets[k].role !== "warmup") return {...target, kg, source: "session",
       reason: block.sets[k].reason === "equipment" && kg !== target.kg ? "equipment" : undefined};
   }
@@ -560,7 +576,7 @@ function start(kind) {
     routine: isRun ? null : current.routine.id, program_rev: program.rev,
     makeup_for: isRun ? null : current.makeup, note: "",
     ...(kind === "strength" && coach?.week && day >= coach.week.start && day <= coach.week.end ? {coach_week: true} : {}),
-    blocks: kind === "strength" ? current.routine.blocks.map(options => makeBlock(options, options[0], day, sessionId)) : [],
+    blocks: kind === "strength" ? current.routine.blocks.map(options => makeBlock(options, defaultOption(options, day, sessionId), day, sessionId)) : [],
     device: {app: "sokan-gym-web", app_rev: appRev, tz: offset(date)}
   };
   const draft = {record, rest: null, run: {enabled: isRun, minutes: isRun ? program.run_minutes.standalone : program.run_minutes.attached[0], km: "", pace: ""}};
@@ -660,7 +676,7 @@ function stepper(label, input, seed = 0) {
   return wrap;
 }
 
-const reasons = {equipment: "기구·중량 사용 불가", time: "시간 부족", fatigue: "피로", discomfort: "불편함", other: "기타"};
+const reasons = {equipment: "기구·중량 사용 불가", time: "시간 부족", fatigue: "피로", discomfort: "불편함", form: "자세·가동범위 부족", other: "기타"};
 const discomfortOptions = {no: "없음", yes: "있음"};
 
 function optionalSelect(options, value) {
@@ -755,13 +771,21 @@ function renderBlock(block, i) {
     title.append(node("p", "주로 " + main.join(" · ") + (helpers.length ? "\n함께 " + helpers.join(" · ") : ""), {className: "muscles"}));
   }
   const record = state.draft.record;
+  // Never done on this phone and still at the program's own start: there is no "last time" to refer to.
+  const firstDay = Boolean(ex?.first_day) && !exerciseHistory(block.exercise, record.session_id).length &&
+    (block.bodyweight ? lowerReps(block.sets[0].planned.reps) === ex.target_reps : block.sets[0].planned.kg === null);
+  const plain = [whyText.same, whyText.start];
   if (block.fixed_targets) {
-    title.append(node("p", "김계란: " + (block.coach_note || "운동 시작 때 정한 세트별 목표"), {className: "coach-note"}));
+    if (!firstDay || !plain.includes(block.coach_note)) {
+      title.append(node("p", "김계란: " + (block.coach_note || "운동 시작 때 정한 세트별 목표"), {className: "coach-note"}));
+    }
   } else if (ex) {
     const goal = progressTarget(block.exercise, record.date, record.session_id);
     const change = changeText(goal, block.bodyweight);
     title.append(node("p", "김계란: " + whyText[goal.why] + (change ? " (" + change + ")" : ""), {className: "coach-note"}));
   }
+  if (ex?.cue) title.append(node("p", ex.cue, {className: "cue"}));
+  if (firstDay) title.append(node("p", ex.first_day, {className: "hint"}));
   head.append(title);
   const figure = bodyFigure(ex, "both");
   if (figure) head.append(figure);
@@ -854,7 +878,8 @@ function renderBlock(block, i) {
       hint = "눌러서 든 무게를 넣어 주세요" + (target.range ? " · " + rangeText(target.range) : "");
     } else {
       main = item.n + "세트 · " + goal;
-      hint = (target.source ? sourceText[target.source] : "맨몸") + (target.range ? " · " + rangeText(target.range) : "");
+      hint = (target.search ? "앞 세트가 " + (target.search > 0 ? "가벼워서 한 칸 올림" : "무거워서 한 칸 내림") :
+        target.source ? sourceText[target.source] : "맨몸") + (target.range ? " · " + rangeText(target.range) : "");
     }
     if (item.extra) main = "추가 " + main;
     const details = button(main, () => setEditor(i, j, status === "failed" ? "fail" : "done"), "set-main");
@@ -1420,7 +1445,7 @@ function renderCoach() {
     const item = node("li", null);
     const text = node("span", null, {className: "what"});
     text.append(node("span", ex.label, {className: "name"}), node("span", whyText[target.why], {className: "muscles"}));
-    item.append(text, node("span", doseText(target, Boolean(ex.bodyweight)), {className: "dose"}));
+    item.append(text, node("span", plannedDose(ex, target), {className: "dose"}));
     list.append(item);
   }
   box.append(list);
@@ -1446,8 +1471,9 @@ function renderProbe() {
 function routinePreview(routine, day) {
   const list = node("ul", null, {className: "preview"});
   for (const options of routine.blocks) {
-    const ex = program.exercises[options[0]];
-    const target = progressTarget(options[0], day, null);
+    const chosen = defaultOption(options, day);
+    const ex = program.exercises[chosen];
+    const target = progressTarget(chosen, day, null);
     const item = node("li", null);
     const figure = bodyFigure(ex, "best");
     const text = node("span", null, {className: "what"});
@@ -1455,7 +1481,7 @@ function routinePreview(routine, day) {
     if (muscleText(ex)) text.append(node("span", muscleText(ex), {className: "muscles"}));
     if (figure) item.append(figure);
     item.append(text,
-      node("span", doseText(target, Boolean(ex.bodyweight)) + (upWhy.has(target.why) ? " ↑" : downWhy.has(target.why) ? " ↓" : ""), {className: "dose"}));
+      node("span", plannedDose(ex, target) + (upWhy.has(target.why) ? " ↑" : downWhy.has(target.why) ? " ↓" : ""), {className: "dose"}));
     list.append(item);
   }
   return list;

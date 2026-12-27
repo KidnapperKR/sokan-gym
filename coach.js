@@ -27,11 +27,30 @@ const WHY = {
   backoff: "성공한 세트 유지 · 못 미친 세트는 수행에 맞게 조정",
   actual: "실제 성공한 중량·횟수를 다음 기준으로 채택",
   rep_bridge: "기구 증량 폭 제한 · 반복수 먼저 올림",
+  calibrated: "첫 기록으로 시작 무게를 정함",
+  in_range: "목표 범위 안 · 무게 유지하고 횟수를 더 채움",
+  confirm: "최고 횟수 도달 · 한 번 더 확인하고 올림",
+  once: "한 번 못 미침 → 내리지 않고 그대로 다시",
+  after_raise: "올린 직후 못 미침 → 같은 무게로 한 번 더",
+  undo_raise: "올린 뒤 두 번 못 미침 → 이전 무게로",
+  plateau: "여러 번 제자리 → 한 단계 낮춰 다시 쌓기",
+  form: "자세·가동범위 부족 → 올리지 않고 그대로",
+  form_lower: "자세가 두 번 무너짐 → 한 단계 낮춤",
+  pain: "불편 기록 · 실패로 세지 않음 → 올리지 않음, 아프면 빼기",
+  next_move: "두 번 확인 → 다음 단계 동작으로",
+  prev_move: "두 번 못 미침 → 쉬운 단계 동작으로",
+  new_move: "이 단계 동작으로 진행 · 실제 횟수를 기록",
 };
+// Range strategies (ex.strategy). Every threshold is a policy value, overridable in gym-program.json
+// under coach_policy.range. They are engineering choices, not physiological limits.
+const RANGE = {confirm_days: 2, fail_days: 2, stall_days: 3, form_days: 2, rep_cap: 20, min_rir: 1,
+  gap_days: 21, long_gap_days: 35};
 const round2 = value => Math.round(value * 100) / 100;
 
 function firstRx(ex) {
-  return {kg: ex.kg ?? null, reps: ex.target_reps ?? lowerReps(ex.reps), sets: ex.sets, misses: 0, why: "start", since: null, prev: null};
+  return {kg: ex.kg ?? null, reps: ex.target_reps ?? lowerReps(ex.reps), sets: ex.sets, misses: 0, why: "start", since: null, prev: null,
+    // Variants of one ladder keep separate records; exactly one of them is the current step.
+    ...(ex.ladder ? {current: Boolean(ex.ladder_start)} : {})};
 }
 
 function lowerReps(reps) {
@@ -116,7 +135,7 @@ function legacyStep(ex, rx, block) {
 // v3 policy: compare exposures at the same planned load and rep target before progressing.
 function step(ex, rx, block, record = {}, policy = null) {
   if (!policy) return legacyStep(ex, rx, block);
-  if (policy.version >= 4) return stepV4(ex, rx, block, record, policy);
+  if (policy.version >= 4) return ex.strategy ? stepRange(ex, rx, block, record, policy) : stepV4(ex, rx, block, record, policy);
   const regular = block.sets.filter(s => !s.extra && s.role !== "warmup");
   const tried = regular.filter(s => s.done);
   const extras = block.sets.filter(s => s.extra && s.role !== "warmup" && performed(s));
@@ -382,6 +401,196 @@ function stepV4(ex, rx, block, record, policy) {
   return result(next, why, actuals);
 }
 
+// ---- range strategies: "double" (external load) and "ladder" (bodyweight variants, then added load) ----
+// Exercises without `strategy` never reach this code.
+
+// Epley relation, used only to convert reps between two nearby loads.
+function repsAt(kg, reps, other) {
+  return 30 * ((1 + reps / 30) * kg / other - 1);
+}
+
+// Reps to own before the next machine step: enough that the range floor is still reachable after the jump.
+function topReps(ex, kg, cfg) {
+  const [low, upper = low] = String(ex.reps).split("-").map(Number);
+  const step = ex.step_kg || 0;
+  if (ex.bodyweight || !step || !kg) return {top: upper, large: false};
+  const need = Math.ceil(round2(repsAt(kg + step, low, kg)));
+  return {top: Math.min(Math.max(upper, need), Math.max(upper, cfg.rep_cap)), large: need > cfg.rep_cap};
+}
+
+function clamp(value, low, high) {
+  return Math.max(low, Math.min(high, value));
+}
+
+// First-day search: the next set's load from the set just done. null = no comparable set yet.
+function calibrate(ex, done, form = false) {
+  if (ex.strategy !== "double" || !done || !(done.reps > 0) || !Number.isFinite(done.kg)) return null;
+  const [low, upper = low] = String(ex.reps).split("-").map(Number);
+  const step = ex.step_kg || 0;
+  if (!form && (done.reps > upper || done.reps === upper && !(done.rir < 2) || done.rir >= 4)) return round2(done.kg + step);
+  if (form || done.reps < low) return Math.max(ex.min_kg ?? step, round2(done.kg - step));
+  return done.kg;
+}
+
+function stepRange(ex, rx, block, record, policy) {
+  const cfg = {...RANGE, ...(policy.range || {})};
+  const previous = targetsOf(rx);
+  const bodyweight = Boolean(ex.bodyweight);
+  const regular = block.sets.filter(s => !s.extra && s.role !== "warmup");
+  const extra = block.sets.filter(s => s.extra && s.role !== "warmup" && performed(s));
+  const recovery = record.recovery || {};
+  const [low, upper = low] = String(ex.reps).split("-").map(Number);
+  const step = ex.step_kg || 0;
+  const track = {...(rx.track || {})};
+  const day = record.date || record.started_at?.slice(0, 10);
+  const fill = (kg, reps) => previous.map(() => ({kg, reps}));
+
+  function finish(targets, why, next = track, move = null) {
+    return {...withTargets(rx, targets), why, track: next, misses: next.fails || 0, streak: 0, jump_streak: 0,
+      prev: rx.kg === null && !bodyweight || sameTargets(targets, previous) ? null : dimensions(withTargets(rx, previous)),
+      ...(move ? {move} : {})};
+  }
+  // One step easier: lighter with an equivalent rep goal, an easier variant, or (at the floor) fewer reps.
+  function easier(kg, reps, why) {
+    const average = reps.reduce((sum, r) => sum + r, 0) / reps.length;
+    const lighter = round2(kg - step);
+    if (!bodyweight && step && lighter >= (ex.min_kg ?? step)) {
+      return finish(fill(lighter, clamp(Math.floor(repsAt(kg, average, lighter)) - 1, low, upper)), why, {guard: true});
+    }
+    if (bodyweight && step && kg > 0) return finish(fill(lighter > 0 ? lighter : null, low), why, {guard: true});
+    if (ex.ladder && ex.stage > 1) return finish(previous, "prev_move", {}, "down");
+    return finish(fill(rx.kg, clamp(Math.round(average), 1, upper)), "fewer_reps", {});
+  }
+
+  const painful = recovery.discomfort === "yes" || block.discomfort === "yes" || block.sets.some(s => s.reason === "discomfort");
+  if (painful) return finish(previous, "pain");
+  if (block.sets.some(s => s.reason === "equipment")) return finish(previous, "equipment");
+  if (!regular.some(s => s.done)) return finish(previous, "partial");
+  if (regular.some(s => s.done?.reps > 0 && (bodyweight ? s.done.kg !== null : !Number.isFinite(s.done.kg)))) return finish(previous, "mixed");
+  const tired = recovery.fatigue === "high" || recovery.sleep === "poor" || record.feeling === "힘들었음" ||
+    block.sets.some(s => s.reason === "fatigue");
+  const badForm = regular.some(s => s.reason === "form");
+
+  // First session: no prescribed load yet, so take the load the sets themselves point to.
+  if (rx.kg === null && !bodyweight) {
+    const tries = regular.filter(performed);
+    if (!tries.length) return finish(previous, "partial");
+    const good = tries.filter(s => s.reason !== "form" && s.done.reps >= low);
+    if (!good.length) {
+      const lightest = Math.min(...tries.map(s => s.done.kg));
+      return finish(fill(Math.max(ex.min_kg ?? step, round2(lightest - step)), low), "calibrated", {});
+    }
+    const kg = Math.max(...good.map(s => s.done.kg));
+    const at = good.filter(s => s.done.kg === kg);
+    const {top, large} = topReps(ex, kg, cfg);
+    const clear = !tired && !badForm && !large && at.length === tries.length && at.every(s => s.done.reps >= top);
+    if (clear && step) return finish(fill(round2(kg + step), low), "calibrated", {});
+    if (at.length < tries.length) return finish(fill(kg, low), "calibrated", {});
+    return finish(previous.map((_, i) => ({kg, reps: at[i] ? Math.min(top, at[i].done.reps + (tired ? 0 : 1)) : low})), "calibrated", {});
+  }
+
+  const base = rx.kg ?? 0;
+  if (badForm) {
+    const count = (track.form || 0) + 1;
+    if (count < cfg.form_days) return finish(previous, "form", {...track, form: count});
+    const result = easier(base, [low], "form_lower");
+    return result.why === "form_lower" ? {...withTargets(result, fill(result.kg, low)), prev: result.prev} : result;
+  }
+  if (tired) return finish(previous, "recovery");
+  // A missing set or one stopped for time is not a failed attempt.
+  if (regular.length < previous.length && record.coach_week) return finish(previous, "weekly");
+  if (regular.length !== previous.length || regular.some(s => !s.done || s.reason)) return finish(previous, "partial");
+  if (extra.length >= (policy.max_extra_sets ?? 3)) return finish(previous, "effort");
+
+  const loads = regular.map(s => loadOf(s.done, bodyweight) ?? 0);
+  const reps = regular.map(s => s.done.reps);
+  let kg = base;
+  if (Math.min(...loads) > base) {
+    if (reps.some(r => r < low)) return finish(previous, "mixed");
+    kg = Math.min(...loads);
+    track.raised = {targets: previous, misses: 0};
+  } else if (Math.max(...loads) < base) {
+    const count = (track.under || 0) + 1;
+    if (count < cfg.fail_days) return finish(previous, "under", {...track, under: count});
+    const lighter = Math.min(...loads);
+    return finish(reps.map(r => ({kg: bodyweight && !lighter ? null : lighter, reps: clamp(r, low, upper)})), "actual", {});
+  }
+  delete track.under;
+  delete track.form;
+  const shown = kg || !bodyweight ? kg : null;
+  const reached = reps.map((r, i) => loads[i] >= kg ? r : 0);
+  const total = reached.reduce((sum, r) => sum + r, 0);
+
+  if (reached.some(r => r < low)) {
+    // One bad day never lowers the dose, and a miss that still improves on the last miss is progress.
+    const better = track.missed !== undefined && total > track.missed;
+    if (track.raised) {
+      const count = better ? track.raised.misses : track.raised.misses + 1;
+      if (count < cfg.fail_days) return finish(previous, "after_raise", {...track, missed: total, raised: {...track.raised, misses: count}});
+      return finish(track.raised.targets, "undo_raise", {guard: true});
+    }
+    const fails = better ? track.fails || 1 : (track.fails || 0) + 1;
+    if (fails < cfg.fail_days) return finish(previous, "once", {...track, fails, missed: total});
+    return easier(kg, reached, "lighter");
+  }
+  delete track.fails;
+  delete track.missed;
+  delete track.raised;
+
+  const {top, large} = topReps(ex, kg, cfg);
+  if (regular.some(s => { const rir = s.done.rir ?? block.rir ?? recovery.rir; return Number.isInteger(rir) && rir < cfg.min_rir; })) {
+    return finish(reached.map(r => ({kg: shown, reps: Math.min(top, r)})), "effort");
+  }
+  if (reached.every(r => r >= top)) {
+    const same = track.top?.kg === kg;
+    const count = same ? track.top.count + (track.top.day === day ? 0 : 1) : 1;
+    // Bodyweight steps, oversized plates and a load that failed before need a second day.
+    if ((bodyweight || large || track.guard) && count < cfg.confirm_days) {
+      return finish(fill(shown, top), "confirm", {...track, top: {kg, count, day}});
+    }
+    if (ex.ladder && !ex.ladder_last) return finish(fill(shown, top), "next_move", {}, "up");
+    if (!step) return finish(fill(shown, top), "top", {...track, top: {kg, count, day}});
+    return finish(fill(round2(kg + step), low), "up_kg", {raised: {targets: fill(shown, top), misses: 0}});
+  }
+  delete track.top;
+  const best = track.best?.kg === kg ? track.best.total : 0;
+  const stall = total > best ? 0 : (track.stall || 0) + 1;
+  if (stall >= cfg.stall_days) return easier(kg, reached, "plateau");
+  const targets = reached.map((r, i) => ({kg: shown,
+    reps: Math.min(top, kg > base || r >= previous[i].reps ? r + 1 : previous[i].reps)}));
+  return finish(targets, reached.every((r, i) => r >= previous[i].reps) ? "up_reps" : "in_range",
+    {...track, stall, best: {kg, total: Math.max(best, total)}});
+}
+
+// Move the ladder pointer when the current variant asked for it; other variants keep their own records.
+function climb(program, rx, id) {
+  const {move, ...own} = rx[id];
+  rx[id] = own;
+  if (!move || !own.current) return;
+  const {ladder, stage} = program.exercises[id];
+  const next = Object.keys(program.exercises).find(key => program.exercises[key].ladder === ladder &&
+    program.exercises[key].stage === stage + (move === "up" ? 1 : -1));
+  if (!next) return;
+  rx[id] = {...own, current: false};
+  rx[next] = {...rx[next], current: true, why: "new_move", prev: null, track: {}};
+}
+
+// Which exercise of a routine slot to do now: the current ladder step, otherwise the first option.
+function pick(options, current) {
+  return options.find(id => current(id)) || options[0];
+}
+
+function rangeGap(ex, rx, days, policy) {
+  const cfg = {...RANGE, ...(policy.range || {})};
+  if (days < cfg.gap_days || rx.kg === null && !ex.bodyweight) return rx;
+  const low = lowerReps(ex.reps);
+  const step = ex.step_kg || 0;
+  const back = days >= cfg.long_gap_days && step && (rx.kg ?? 0) - step >= (ex.bodyweight ? 0 : ex.min_kg ?? step);
+  const targets = targetsOf(rx).map(({kg, reps}) => back ? {kg: ex.bodyweight && kg === step ? null : round2(kg - step), reps: low} :
+    {kg, reps: Math.min(reps, Math.max(low, reps - 2))});
+  return {...withTargets(rx, targets), why: "gap", prev: null, misses: 0, track: {}};
+}
+
 function firstAll(program) {
   return Object.fromEntries(Object.entries(program.exercises).map(([id, ex]) => {
     const rx = firstRx(ex);
@@ -389,9 +598,10 @@ function firstAll(program) {
   }));
 }
 
-function dayGap(rx, day, policy) {
+function dayGap(rx, day, policy, ex = null) {
   if (!policy || !rx.since || !day) return rx;
   const last = rx.last_day || rx.since.slice(0, 10);
+  if (ex?.strategy && policy.version >= 4) return rangeGap(ex, rx, (Date.parse(day) - Date.parse(last)) / 86400000, policy);
   if (Date.parse(day) - Date.parse(last) < (policy.gap_days ?? 14) * 86400000) return rx;
   if (policy.version >= 4) {
     const targets = targetsOf(rx).map((target, i) => {
@@ -455,7 +665,7 @@ function replay(program, records, seed, through) {
       // A second block of the same exercise in one session is extra volume, not a second exposure.
       if (seen.has(id)) continue;
       seen.add(id);
-      const previous = dayGap(rx[id] || firstRx(ex), record.date, policy);
+      const previous = dayGap(rx[id] || firstRx(ex), record.date, policy, ex);
       const repeatedBlocks = policy ? record.blocks.filter(b => b !== block && b.exercise === id) : [];
       const repeated = repeatedBlocks.flatMap(b => b.sets || []).map(s => ({...s, extra: true}));
       const trained = block.sets.some(s => s.role !== "warmup" && s.done);
@@ -463,10 +673,11 @@ function replay(program, records, seed, through) {
       if (policy?.version >= 4 && repeatedBlocks.some(b => b.discomfort === "yes")) merged.discomfort = "yes";
       const result = step(ex, previous, merged, record, policy);
       rx[id] = trained ? {...result, since: record.started_at, last_day: record.date} : result;
+      if (ex.ladder) climb(program, rx, id);
     }
   }
   if (through) applyChanges(through);
-  for (const id in rx) rx[id] = dayGap(rx[id], through, policy);
+  for (const id in rx) rx[id] = dayGap(rx[id], through, policy, program.exercises[id]);
   return rx;
 }
 
@@ -522,7 +733,7 @@ function okrProgress(okr, records, day) {
   }));
 }
 
-return {WHY, firstRx, legacyStep, step, replay, cap, lowerReps, loadOf, okrProgress, judge, performed, targetsOf};
+return {WHY, RANGE, calibrate, pick, firstRx, legacyStep, step, replay, cap, lowerReps, loadOf, okrProgress, judge, performed, targetsOf};
 })();
 
 if (typeof module !== "undefined") {
