@@ -30,9 +30,9 @@
 }
 * { box-sizing: border-box; }
 body { margin: 0 auto; padding: max(1.1rem, env(safe-area-inset-top)) 1rem max(2.5rem, env(safe-area-inset-bottom)); max-width: 36rem; line-height: 1.45; }
-header { display: flex; justify-content: space-between; align-items: end; gap: 1rem; margin-block: .4rem 1.4rem; }
-header span { letter-spacing: .32em; font-size: .68rem; font-weight: 700; color: var(--muted); }
-header h1 { margin: .15rem 0 0; font-size: 1.75rem; font-weight: 800; letter-spacing: -.02em; }
+header { display: flex; justify-content: space-between; align-items: end; gap: 1rem; margin-block: 0 .7rem; }
+header span { display: block; line-height: 1.2; letter-spacing: .32em; font-size: .62rem; font-weight: 700; color: var(--muted); }
+header h1 { margin: 0; font-size: 1.3rem; font-weight: 800; letter-spacing: -.02em; }
 header p { margin: 0 0 .25rem; font-size: .9rem; font-weight: 600; font-variant-numeric: tabular-nums; border: 1px solid var(--line-strong); border-radius: 99px; padding: .2rem .7rem; }
 h1, h2, h3, p { margin-block: 0 .6rem; }
 h2 { font-size: 1.2rem; font-weight: 750; letter-spacing: -.01em; }
@@ -58,13 +58,13 @@ button:active { transform: scale(.98); }
 
 /* Today's plan */
 .preview { list-style: none; margin: .2rem 0 .9rem; padding: 0; }
-.preview li { display: flex; align-items: center; gap: .8rem; padding: .55rem 0; border-bottom: 1px solid var(--line); }
+.preview li { display: flex; align-items: center; gap: .8rem; padding: .35rem 0; border-bottom: 1px solid var(--line); }
 .preview li:last-child { border-bottom: 0; }
 .preview .what { flex: 1; min-width: 0; display: grid; }
 .preview .name { font-weight: 600; }
 .preview .muscles { font-size: .8rem; color: var(--muted); }
 .preview .dose { font-variant-numeric: tabular-nums; white-space: pre-line; text-align: right; max-width: 58%; color: var(--muted); }
-.preview .body-figure { flex: none; width: 3.6rem; height: 3.6rem; padding: .2rem; border-radius: 12px; background: var(--soft); }
+.preview .body-figure { flex: none; width: 2.9rem; height: 2.9rem; padding: .15rem; border-radius: 12px; background: var(--soft); }
 
 /* Muscle figures: worked muscles solid ink, helpers mid grey, the rest of the body a faint outline */
 .body-figure .m-base { fill: var(--figure-base); }
@@ -143,3 +143,42 @@ dialog::backdrop { background: #000a; }
 
 /* execution cue of an exercise (gym-program.json `cue`) */
 .cue { margin: 4px 0 0; font-size: 0.9rem; line-height: 1.45; }
+
+/* First screen: OKR bars, then the next workout, on one iPhone 14 Pro screen (393×852 pt) */
+.okr { padding: .7rem 1.05rem; }
+.okr summary { display: grid; grid-template-columns: minmax(0, 1fr); gap: .3rem; padding: 0; font-weight: 400; position: relative; }
+.okr summary::after { position: absolute; top: -.15rem; right: 0; }
+.okr details[open] > summary { margin-bottom: .9rem; }
+.okr-head { display: flex; align-items: baseline; gap: .6rem; padding-right: 1.4rem; font-size: .95rem; }
+.okr-head .elapsed { margin-left: auto; color: var(--muted); font-size: .76rem; }
+.okr-bar { display: grid; grid-template-columns: 4.6rem minmax(0, 1fr) 2.5rem 5.9rem; align-items: center; gap: .5rem; font-size: .84rem; font-variant-numeric: tabular-nums; }
+.okr-bar strong { text-align: right; }
+.okr-bar small { color: var(--muted); font-size: .74rem; white-space: nowrap; }
+.okr-bar .track { position: relative; height: .6rem; border-radius: 99px; background: var(--line); }
+.okr-bar .track.empty { background: transparent; border: 1px dashed var(--muted); }
+.okr-bar .fill { display: block; height: 100%; border-radius: 99px; background: var(--ink); }
+.okr-bar .mark { position: absolute; top: -.2rem; bottom: -.2rem; width: 2px; margin-left: -1px; background: var(--muted); box-shadow: 0 0 0 1px var(--paper); }
+
+.pending summary { font-size: .92rem; }
+.card.pending { padding-block: 0; border-width: 1px; border-color: var(--line); }
+.pending summary .count { margin-left: auto; margin-right: .7rem; color: var(--muted); font-variant-numeric: tabular-nums; }
+
+.calendar-head { display: flex; align-items: center; gap: .3rem; margin-bottom: .3rem; }
+.calendar-head h2 { flex: 1; margin: 0; }
+.calendar-head small { color: var(--muted); font-size: .85rem; font-weight: 500; margin-left: .3rem; }
+.calendar-head button { min-height: 44px; width: 44px; padding: 0; border-color: transparent; font-size: 1.4rem; }
+.calendar-grid { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); justify-items: center; }
+.calendar-grid .weekday { color: var(--muted); font-size: .74rem; padding-block: .2rem; }
+.day { position: relative; width: 100%; min-height: 44px; padding: 0; border: 0; background: transparent; font-weight: 500; font-size: .9rem; font-variant-numeric: tabular-nums; isolation: isolate; }
+.day::before { content: ""; position: absolute; z-index: -1; width: 36px; height: 36px; left: 50%; top: 50%; transform: translate(-50%, -50%); border-radius: 50%; border: 1.5px solid transparent; }
+.day[data-status="strength"] { color: var(--paper); font-weight: 750; }
+.day[data-status="strength"]::before { background: var(--ink); }
+.day[data-status="run"]::before { border-color: var(--ink); }
+.day[data-status="planned"]::after { content: ""; position: absolute; left: 50%; bottom: 6px; width: 4px; height: 4px; margin-left: -2px; border-radius: 50%; background: var(--ink); }
+.day.now { font-weight: 800; text-decoration: underline; text-underline-offset: 3px; }
+.day.picked::before { outline: 2px solid var(--muted); outline-offset: 1px; }
+.calendar-detail { margin: .4rem 0 0; font-size: .84rem; }
+.card.today { padding-block: .85rem; }
+.card.today h2 { margin-bottom: .15rem; }
+.card.today h2 + .muted { margin-bottom: .2rem; font-size: .84rem; }
+.card.today .preview { margin-bottom: .5rem; }

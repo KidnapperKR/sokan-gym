@@ -4,7 +4,7 @@ const program = globalThis.GYM_PROGRAM;
 const storageKey = "sokan.gym.web.v1";
 const coachKey = "sokan.gym.coach.v1";
 const schema = "sokan.gym.v2";
-const appRev = "0.11.0";
+const appRev = "0.12.0";
 const restSeconds = program.rest_seconds || 90;
 const app = document.querySelector("#app");
 const sheet = document.querySelector("#sheet");
@@ -26,6 +26,10 @@ let seenDate;
 let restView = null;
 let audio = null;
 let coach = null;
+// Folded panels the user opened, and the calendar month: kept across repaints of this visit.
+const openPanels = new Set();
+let calendarMonth = null;
+let calendarDay = null;
 
 function showError(message) {
   errorBox.textContent = message;
@@ -150,6 +154,16 @@ function field(label, control) {
 function more(label, ...children) {
   const box = node("details", null, {className: "more"});
   box.append(node("summary", label), ...children);
+  return box;
+}
+
+// A folded panel that stays open when the screen is painted again.
+function keepOpen(key, box) {
+  box.open = openPanels.has(key);
+  box.addEventListener("toggle", () => {
+    if (box.open) openPanels.add(key);
+    else openPanels.delete(key);
+  });
   return box;
 }
 
@@ -1346,6 +1360,8 @@ function renderPrivateSync() {
         const body = readBodyGoal(backup.body_composition_goal);
         if (body) next.body_composition_goal = body;
         else delete next.body_composition_goal;
+        next.body_goal_okr = backup.okr ?? null;
+        next.body_measurements = readMeasurements(backup.body_measurements);
         next.backup_baseline = Object.fromEntries(Object.entries(backup.baseline_loads || {})
           .filter(([key, value]) => Object.hasOwn(program.exercises, key) &&
             (value === null || Number.isFinite(value) && value >= 0)));
@@ -1368,8 +1384,13 @@ function renderPending() {
   // Test records wait in the cleanup card instead of asking to be sent.
   const pending = Object.values(state.outbox).filter(entry => !isTest(entry.record)).reverse();
   if (!pending.length) return;
-  const section = card("Mac 반영 확인 대기", "pending");
-  section.append(node("p", "단축어 저장은 Mac 반영과 달라요. Mac이 만든 운동 백업을 가져오면 반영 여부를 확인할 수 있어요.", {className: "muted"}));
+  const section = card(null, "pending");
+  const summary = node("summary", null);
+  summary.append(node("span", "Mac 반영 확인 대기"), node("span", pending.length + "건", {className: "count"}));
+  const box = keepOpen("pending", node("details", null));
+  box.append(summary);
+  section.append(box);
+  box.append(node("p", "단축어 저장은 Mac 반영과 달라요. Mac이 만든 운동 백업을 가져오면 반영 여부를 확인할 수 있어요.", {className: "muted"}));
   for (const entry of pending) {
     const line = node("div", null, {className: "entry"});
     line.append(node("p", recordTitle(entry.record), {className: "entry-title"}));
@@ -1380,7 +1401,7 @@ function renderPending() {
       if (commit({...state, outbox})) render();
     }, "primary"), button("다시 보내기", () => handoff(entry, "text")));
     line.append(sendMenu(mode => handoff(entry, mode)));
-    section.append(line);
+    box.append(line);
   }
 }
 
@@ -1509,17 +1530,96 @@ function readBodyGoal(body) {
   }
 }
 
+function readMeasurements(rows) {
+  const valid = (value, max) => Number.isFinite(value) && value > 0 && value <= max;
+  return (Array.isArray(rows) ? rows : []).filter(r => /^\d{4}-\d\d-\d\d$/.test(r?.date) &&
+    valid(r.fat_percent, 100) && valid(r.skeletal_muscle_kg, 500))
+    .map(({date, fat_percent, skeletal_muscle_kg}) => ({date, fat_percent, skeletal_muscle_kg}))
+    .sort((a, b) => a.date < b.date ? -1 : 1);
+}
+
+// Body goals and measurements are private: they come only from the iCloud backup, and only while the OKR is the same one.
+function bodyGoal() {
+  const same = state.body_goal_okr ?
+    JSON.stringify(canonical(state.body_goal_okr)) === JSON.stringify(canonical(program.okr)) :
+    state.backup_program_rev === program.rev;
+  return readBodyGoal(program.okr.body_composition ?? (same ? state.body_composition_goal : undefined));
+}
+
+// Key results of one period: rate 0-1, or null when there is nothing to measure yet.
+function keyResults(period, day) {
+  const goal = bodyGoal()?.[period.months];
+  const measured = readMeasurements(state.body_measurements).filter(r => r.date <= day);
+  const since = measured.filter(r => r.date >= program.okr.start);
+  const base = since[0] ?? measured.at(-1);
+  const last = measured.at(-1);
+  const bodyRow = (label, key, unit) => {
+    if (!goal || !base) return {label, rate: null, note: "운동 백업 필요"};
+    const way = goal[key] - base[key];
+    const reached = key === "fat_percent" ? last[key] <= goal[key] : last[key] >= goal[key];
+    return {label, rate: reached ? 1 : Math.max(0, Math.min(.99, (last[key] - base[key]) / way)),
+      note: last[key] + " → " + goal[key] + unit};
+  };
+  let training = {label: "어깨·팔·복근", rate: null, note: "기준 확정 대기"};
+  if (period.targets.length) {
+    // Machine and dumbbell shoulder press are alternatives: the better one counts once.
+    const groups = new Map();
+    for (const target of period.targets) {
+      const key = target.exercise.endsWith("_shoulder_press") ? "shoulder_press" : target.exercise;
+      groups.set(key, Math.max(groups.get(key) ?? 0, target.rate));
+    }
+    const rates = [...groups.values()];
+    training = {label: "주요 중량", rate: rates.reduce((a, b) => a + b, 0) / rates.length,
+      note: rates.filter(rate => rate === 1).length + "/" + rates.length + "종목 달성"};
+  }
+  return [bodyRow("체지방률", "fat_percent", "%"), training, bodyRow("골격근량", "skeletal_muscle_kg", "kg")];
+}
+
+const percent = rate => Math.floor(rate * 100 + 1e-9);
+
+function okrBar(label, rate, note, elapsed) {
+  const row = node("div", null, {className: "okr-bar"});
+  const track = node("span", null, {className: "track" + (rate === null ? " empty" : "")});
+  track.setAttribute("role", "img");
+  track.setAttribute("aria-label", label + " " + (rate === null ? note : "달성률 " + percent(rate) + "%"));
+  if (rate !== null) {
+    const fill = node("span", null, {className: "fill"});
+    fill.style.width = percent(rate) + "%";
+    track.append(fill);
+  }
+  if (elapsed !== null) {
+    const mark = node("span", null, {className: "mark"});
+    mark.style.left = elapsed + "%";
+    track.append(mark);
+  }
+  row.append(node("span", label, {className: "name"}), track,
+    node("strong", rate === null ? "–" : percent(rate) + "%"), node("small", note));
+  return row;
+}
+
+function elapsedPercent(period, day) {
+  const from = Date.parse(program.okr.start);
+  return Math.max(0, Math.min(100, Math.round((Date.parse(day) - from) / (Date.parse(period.end) - from) * 100)));
+}
+
 function okrCard(day) {
   const okr = program.okr;
   if (!okr?.periods.length) return;
   const section = node("section", null, {className: "card okr"});
-  const panel = more("3개월·6개월 운동 목표");
-  panel.append(node("p", "상체 A·B의 어깨 운동부터 기록해 보세요. " +
-    "아래는 기간 목표예요. 오늘 할 무게와 횟수는 위 운동 카드에 있어요.", {className: "muted"}));
-  const records = liveRecords();
-  const body = readBodyGoal(program.okr.body_composition ??
-    (state.backup_program_rev === program.rev ? state.body_composition_goal : undefined));
-  for (const period of GymCoach.okrProgress(okr, records, day)) {
+  const periods = GymCoach.okrProgress(okr, liveRecords(), day);
+  const now = periods.find(period => day <= period.end) ?? periods.at(-1);
+  const panel = keepOpen("okr", node("details", null));
+  const summary = node("summary", null);
+  const head = node("span", null, {className: "okr-head"});
+  head.append(node("strong", now.months + "개월 OKR 달성률"),
+    node("small", "기간 " + elapsedPercent(now, day) + "% 지남", {className: "elapsed"}));
+  summary.append(head);
+  for (const {label, rate, note} of keyResults(now, day)) summary.append(okrBar(label, rate, note, elapsedPercent(now, day)));
+  panel.append(summary);
+  panel.append(node("p", "막대는 시작 기록에서 목표까지 온 만큼이고, 세로선은 지난 기간이에요. " +
+    "중량은 무게와 횟수를 함께 환산하고, 목표를 " + okr.check_days + "일 해내야 100%가 돼요.", {className: "muted"}));
+  const body = bodyGoal();
+  for (const period of periods) {
     const goal = body?.[period.months];
     const muscleAction = period.months === 3 ? "달성" : "유지";
     panel.append(node("h3", period.months + "개월 · " + period.end + "까지" +
@@ -1535,7 +1635,7 @@ function okrCard(day) {
       const kg = target.kg === null ? "맨몸 " : target.kg + "kg × ";
       const sets = target.sets > 1 ? " × " + target.sets + "세트" : "";
       const item = node("li", null);
-      item.append(node("strong", label), node("span", kg + target.reps + "회" + sets));
+      item.append(node("strong", label), node("span", kg + target.reps + "회" + sets + " · " + percent(target.rate) + "%"));
       const shown = target.exercise === "lateral_raise" ? target.best : target.recent;
       if (shown) {
         const last = shown.kg === null ? "맨몸 " : shown.kg + "kg × ";
@@ -1557,11 +1657,67 @@ function okrCard(day) {
     const drops = body.fat_percentage_point_drop;
     panel.append(node("p", "인바디 잠정 목표 · 체지방률 3개월 −" + drops["3"] + "%p, 6개월 −" +
       drops["6"] + "%p. 골격근량 감소 " + body.max_skeletal_muscle_loss_kg + "kg 이내.", {className: "muted"}));
-  } else if (!body) {
-    panel.append(node("p", "개인 인바디 목표는 운동 백업을 가져오면 표시돼요.", {className: "muted"}));
+  } else if (!body || !readMeasurements(state.body_measurements).length) {
+    panel.append(node("p", "체지방률·골격근량 막대는 아래 「다른 기기의 운동 기록 가져오기」에서 운동 백업을 가져오면 채워져요.", {className: "muted"}));
   }
   section.append(panel);
   return section;
+}
+
+// ---- attendance calendar: filled = strength day, ring = run only, dot = planned from today on ----
+
+function plannedOn(day) {
+  const weekday = new Date(day + "T12:00:00Z").getUTCDay() || 7;
+  const override = program.week_overrides?.[dayShift(day, 1 - weekday)];
+  return (override?.days ?? program.days).includes(weekday) && !override?.rest_days?.includes(weekday);
+}
+
+function renderCalendar(today) {
+  const section = card(null, "calendar");
+  function draw() {
+    const month = calendarMonth ?? today.slice(0, 7);
+    const first = month + "-01";
+    const shiftMonth = amount => {
+      const date = new Date(first + "T12:00:00Z");
+      date.setUTCMonth(date.getUTCMonth() + amount);
+      calendarMonth = date.toISOString().slice(0, 7);
+      calendarDay = null;
+      draw();
+    };
+    const byDay = new Map();
+    for (const record of liveRecords()) {
+      if (!record.date.startsWith(month) || !(record.kind === "run" || strengthDone(record))) continue;
+      byDay.set(record.date, [...(byDay.get(record.date) || []), record]);
+    }
+    const strong = day => (byDay.get(day) || []).some(strengthDone);
+    const head = node("div", null, {className: "calendar-head"});
+    const previous = button("‹", () => shiftMonth(-1));
+    const next = button("›", () => shiftMonth(1));
+    previous.setAttribute("aria-label", "이전 달");
+    next.setAttribute("aria-label", "다음 달");
+    const title = node("h2", "출석 " + Number(month.slice(5)) + "월");
+    title.append(node("small", " 근력 " + [...byDay.keys()].filter(strong).length + "일"));
+    head.append(title, previous, next);
+    const grid = node("div", null, {className: "calendar-grid"});
+    for (const name of "월화수목금토일") grid.append(node("span", name, {className: "weekday"}));
+    const blanks = (new Date(first + "T12:00:00Z").getUTCDay() + 6) % 7;
+    for (let i = 0; i < blanks; i++) grid.append(node("span", ""));
+    for (let day = first; day.startsWith(month); day = dayShift(day, 1)) {
+      const status = strong(day) ? "strength" : byDay.has(day) ? "run" : day >= today && plannedOn(day) ? "planned" : "";
+      const cell = button(String(Number(day.slice(8))), () => {
+        calendarDay = calendarDay === day ? null : day;
+        draw();
+      }, "day" + (day === today ? " now" : "") + (day === calendarDay ? " picked" : ""));
+      cell.dataset.status = status;
+      cell.setAttribute("aria-label", prettyDay(day) + ({strength: " 근력 출석", run: " 러닝", planned: " 운동 예정"}[status] || ""));
+      grid.append(cell);
+    }
+    const detail = !calendarDay ? "채운 원 근력 · 테두리 러닝만 · 작은 점 예정" :
+      prettyDay(calendarDay) + " · " + ((byDay.get(calendarDay) || []).map(recordLabel).join(", ") ||
+        (calendarDay >= today && plannedOn(calendarDay) ? "운동 예정" : "기록 없음"));
+    section.replaceChildren(head, grid, node("p", detail, {className: "muted calendar-detail"}));
+  }
+  draw();
 }
 
 function render() {
@@ -1608,7 +1764,8 @@ function render() {
     }), button("기록 버리기", safeDiscard, "quiet"));
     return;
   }
-  renderCleanup();
+  const goals = okrCard(seenDate);
+  if (goals) app.append(goals);
   const title = day.rest ? "쉬는 날" : day.makeup ? "금요일 보충 · " + day.routine.label :
     day.planned ? "오늘의 운동 · " + day.routine.label : "다음 운동 · " + day.routine.label;
   const section = card(title, "today");
@@ -1623,8 +1780,8 @@ function render() {
     if (!day.makeup) options.push(button("러닝만 " + program.run_minutes.standalone + "분", () => start("run")));
     actions(section, ...options);
   }
-  const goals = okrCard(seenDate);
-  if (goals) app.append(goals);
+  renderCalendar(seenDate);
+  renderCleanup();
   renderPending();
   renderProbe();
   renderHistory();

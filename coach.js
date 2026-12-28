@@ -690,6 +690,19 @@ function cap(rx, review, id, day) {
   return sets === rx.sets ? rx : {...rx, sets, why: "weekly", prev: {kg: rx.kg, reps: rx.reps, sets: rx.sets}};
 }
 
+// One number per work set so load and reps can be compared: bodyweight counts reps, loads use the Epley estimate.
+function okrValue(target, dose) {
+  return target.kg === null ? dose.reps : dose.kg * (1 + Math.min(dose.reps, 30) / 30);
+}
+
+// Share of the way from the first comparable record to the target (0-1). 1 only after the target repeats on enough days.
+function okrRate(target, first, top, done) {
+  if (done) return 1;
+  if (first === null) return 0;
+  const goal = okrValue(target, target);
+  return first >= goal ? .99 : Math.max(0, Math.min(.99, (top - first) / (goal - first)));
+}
+
 function okrProgress(okr, records, day) {
   if (!okr) return [];
   const latest = new Map();
@@ -705,6 +718,8 @@ function okrProgress(okr, records, day) {
       const days = new Set();
       let recent = null;
       let best = null;
+      let first = null;
+      let top = null;
       for (const record of history) {
         if (record.date > period.end) continue;
         for (const block of record.blocks) {
@@ -725,10 +740,13 @@ function okrProgress(okr, records, day) {
           const kg = target.kg === null ? null : Math.min(...sets.map(s => s.done.kg));
           const reps = Math.min(...sets.map(s => s.done.reps));
           if (!recent) recent = {kg, reps, date: record.date};
+          first = okrValue(target, {kg, reps}); // history runs newest → oldest, so the last one kept is the start
+          top = Math.max(top ?? first, first);
           if (record.date >= okr.start && (target.kg === null || kg >= target.kg) && reps >= target.reps) days.add(record.date);
         }
       }
-      return {...target, recent, best, hits: days.size};
+      return {...target, recent, best, hits: days.size,
+        rate: okrRate(target, first, top, days.size >= (okr.check_days || 2))};
     }),
   }));
 }
