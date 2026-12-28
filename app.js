@@ -4,7 +4,7 @@ const program = globalThis.GYM_PROGRAM;
 const storageKey = "sokan.gym.web.v1";
 const coachKey = "sokan.gym.coach.v1";
 const schema = "sokan.gym.v2";
-const appRev = "0.13.0";
+const appRev = "0.14.0";
 const restSeconds = program.rest_seconds || 90;
 const app = document.querySelector("#app");
 const sheet = document.querySelector("#sheet");
@@ -286,6 +286,16 @@ function toggleFavorite(block) {
   if (commit({...state, favorites})) render();
 }
 
+// The routine after the last strength session, across weeks (gym_log.after_last does the same on the Mac).
+function routineAfterLast(day) {
+  const ids = program.routines.map(r => r.id);
+  const last = [...(program.prior_sessions || []).map(p => ({date: p.date, at: 0, routine: p.routine})),
+    ...liveRecords().filter(strengthDone).map(r => ({date: r.date, at: Date.parse(r.started_at), routine: r.routine}))]
+    .filter(r => r.date <= day && ids.includes(r.routine))
+    .sort((a, b) => a.date === b.date ? a.at - b.at : a.date < b.date ? -1 : 1).at(-1);
+  return program.routines[last ? (ids.indexOf(last.routine) + 1) % ids.length : 0];
+}
+
 function todayCard(day) {
   const weekday = new Date(day + "T12:00:00Z").getUTCDay() || 7;
   const monday = dayShift(day, 1 - weekday);
@@ -298,7 +308,7 @@ function todayCard(day) {
   const records = liveRecords().filter(inWeek);
   const done = [...prior, ...records.filter(strengthDone)];
   const used = new Set(done.map(r => r.routine));
-  const routine = program.routines.find(r => !used.has(r.id)) || program.routines[done.length % program.routines.length];
+  const routine = program.rotation === "continue" ? routineAfterLast(day) : program.routines.find(r => !used.has(r.id)) || program.routines[done.length % program.routines.length];
   let makeup = null;
   // A Saturday named in this week's override is a normal training day, not a Friday makeup.
   const saturday = weekday === program.makeup.on && !override?.days?.includes(weekday);

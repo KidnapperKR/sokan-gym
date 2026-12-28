@@ -133,6 +133,9 @@ function legacyStep(ex, rx, block) {
 
 
 // v3 policy: compare exposures at the same planned load and rep target before progressing.
+// Loads follow the recorded weight and reps. The "힘들었음" feeling is a diary entry and never changes a
+// prescription (user rule, 2026-12-28). Reported high fatigue or poor sleep only pauses an increase; it never
+// takes back a weight that was lifted. Only pain goes back to an earlier dose.
 function step(ex, rx, block, record = {}, policy = null) {
   if (!policy) return legacyStep(ex, rx, block);
   if (policy.version >= 4) return ex.strategy ? stepRange(ex, rx, block, record, policy) : stepV4(ex, rx, block, record, policy);
@@ -145,7 +148,7 @@ function step(ex, rx, block, record = {}, policy = null) {
   const hold = (why, streak = 0) => ({...fallback, why, streak, misses: 0, jump_streak: 0});
   const c = record.recovery || {};
   if (c.discomfort === "yes" || c.fatigue === "high" || c.sleep === "poor" ||
-      block.discomfort === "yes" || record.feeling === "힘들었음" ||
+      block.discomfort === "yes" ||
       block.sets.some(s => s.reason === "discomfort" || s.reason === "fatigue")) return hold("recovery");
   if (block.sets.some(s => s.reason === "equipment")) return hold("equipment");
   if (!tried.length) return rx;
@@ -286,12 +289,11 @@ function stepV4(ex, rx, block, record, policy) {
       successful[i] : target);
   }
 
-  // Explicit pain/recovery or equipment substitution invalidates a comparison.
-  if (recovery.discomfort === "yes" || recovery.fatigue === "high" || recovery.sleep === "poor" ||
-      record.feeling === "힘들었음" || block.discomfort === "yes" ||
-      block.sets.some(s => s.reason === "discomfort" || s.reason === "fatigue")) {
+  // Pain or equipment substitution invalidates a comparison.
+  if (recovery.discomfort === "yes" || block.discomfort === "yes" || block.sets.some(s => s.reason === "discomfort")) {
     return result(safeTargets(), "recovery");
   }
+  const tired = recovery.fatigue === "high" || recovery.sleep === "poor" || block.sets.some(s => s.reason === "fatigue");
   if (block.sets.some(s => s.reason === "equipment")) return result(previous, "equipment");
   if (!regular.some(s => s.done)) return result(previous, "partial");
   if (regular.some(s => s.done && s.done.reps > 0 &&
@@ -310,6 +312,7 @@ function stepV4(ex, rx, block, record, policy) {
     }
   }
 
+  if (tired) return result(adopted, "recovery");
   // No missed-set penalty or increase when a work set is absent or stopped for time.
   if (regular.length !== previous.length || regular.some(s => !s.done || s.reason)) {
     return result(adopted, "partial");
@@ -467,7 +470,7 @@ function stepRange(ex, rx, block, record, policy) {
   if (block.sets.some(s => s.reason === "equipment")) return finish(previous, "equipment");
   if (!regular.some(s => s.done)) return finish(previous, "partial");
   if (regular.some(s => s.done?.reps > 0 && (bodyweight ? s.done.kg !== null : !Number.isFinite(s.done.kg)))) return finish(previous, "mixed");
-  const tired = recovery.fatigue === "high" || recovery.sleep === "poor" || record.feeling === "힘들었음" ||
+  const tired = recovery.fatigue === "high" || recovery.sleep === "poor" ||
     block.sets.some(s => s.reason === "fatigue");
   const badForm = regular.some(s => s.reason === "form");
 
