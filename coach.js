@@ -608,7 +608,8 @@ function dayGap(rx, day, policy, ex = null) {
   if (Date.parse(day) - Date.parse(last) < (policy.gap_days ?? 14) * 86400000) return rx;
   if (policy.version >= 4) {
     const targets = targetsOf(rx).map((target, i) => {
-      const success = rx.successful?.[i];
+      // An added set has no result of its own yet: after a break it follows the last set that has one.
+      const success = rx.successful?.[i] || rx.successful?.slice(0, i).findLast(Boolean);
       return success && compareDose(success, target) < 0 ? success : target;
     });
     return {...withTargets(rx, targets), why: "gap", prev: null, streak: 0, misses: 0,
