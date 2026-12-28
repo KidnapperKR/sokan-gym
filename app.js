@@ -4,7 +4,7 @@ const program = globalThis.GYM_PROGRAM;
 const storageKey = "sokan.gym.web.v1";
 const coachKey = "sokan.gym.coach.v1";
 const schema = "sokan.gym.v2";
-const appRev = "0.12.0";
+const appRev = "0.13.0";
 const restSeconds = program.rest_seconds || 90;
 const app = document.querySelector("#app");
 const sheet = document.querySelector("#sheet");
@@ -1362,6 +1362,9 @@ function renderPrivateSync() {
         else delete next.body_composition_goal;
         next.body_goal_okr = backup.okr ?? null;
         next.body_measurements = readMeasurements(backup.body_measurements);
+        next.mac_activities = (Array.isArray(backup.activities) ? backup.activities : [])
+          .filter(a => /^\d{4}-\d\d-\d\d$/.test(a?.date) && typeof a.label === "string" && a.label)
+          .map(({date, label}) => ({date, label: label.slice(0, 20)}));
         next.backup_baseline = Object.fromEntries(Object.entries(backup.baseline_loads || {})
           .filter(([key, value]) => Object.hasOwn(program.exercises, key) &&
             (value === null || Number.isFinite(value) && value >= 0)));
@@ -1664,12 +1667,25 @@ function okrCard(day) {
   return section;
 }
 
-// ---- attendance calendar: filled = strength day, ring = run only, dot = planned from today on ----
+// ---- attendance calendar: filled = strength day, grey = other sport, ring = run only, dot = planned from today on ----
 
 function plannedOn(day) {
   const weekday = new Date(day + "T12:00:00Z").getUTCDay() || 7;
   const override = program.week_overrides?.[dayShift(day, 1 - weekday)];
   return (override?.days ?? program.days).includes(weekday) && !override?.rest_days?.includes(weekday);
+}
+
+// Sports done outside the app: marked here on the phone, or written in the Mac training log (private backup).
+function activitiesOn(day) {
+  const own = state.activities?.[day];
+  return [...new Set([...(state.mac_activities || []).filter(a => a.date === day).map(a => a.label), ...(own ? [own] : [])])];
+}
+
+function setActivity(day, label) {
+  const activities = {...(state.activities || {})};
+  if (label) activities[day] = label;
+  else delete activities[day];
+  return commit({...state, activities});
 }
 
 function renderCalendar(today) {
@@ -1696,26 +1712,37 @@ function renderCalendar(today) {
     previous.setAttribute("aria-label", "이전 달");
     next.setAttribute("aria-label", "다음 달");
     const title = node("h2", "출석 " + Number(month.slice(5)) + "월");
-    title.append(node("small", " 근력 " + [...byDay.keys()].filter(strong).length + "일"));
+    const count = node("small", " 근력 " + [...byDay.keys()].filter(strong).length + "일");
+    title.append(count);
+    let others = 0;
     head.append(title, previous, next);
     const grid = node("div", null, {className: "calendar-grid"});
     for (const name of "월화수목금토일") grid.append(node("span", name, {className: "weekday"}));
     const blanks = (new Date(first + "T12:00:00Z").getUTCDay() + 6) % 7;
     for (let i = 0; i < blanks; i++) grid.append(node("span", ""));
     for (let day = first; day.startsWith(month); day = dayShift(day, 1)) {
-      const status = strong(day) ? "strength" : byDay.has(day) ? "run" : day >= today && plannedOn(day) ? "planned" : "";
+      const status = strong(day) ? "strength" : activitiesOn(day).length ? "other" : byDay.has(day) ? "run" : day >= today && plannedOn(day) ? "planned" : "";
+      if (activitiesOn(day).length) others++;
       const cell = button(String(Number(day.slice(8))), () => {
         calendarDay = calendarDay === day ? null : day;
         draw();
       }, "day" + (day === today ? " now" : "") + (day === calendarDay ? " picked" : ""));
       cell.dataset.status = status;
-      cell.setAttribute("aria-label", prettyDay(day) + ({strength: " 근력 출석", run: " 러닝", planned: " 운동 예정"}[status] || ""));
+      cell.setAttribute("aria-label", prettyDay(day) + ({strength: " 근력 출석", run: " 러닝", other: " " + activitiesOn(day).join(", "), planned: " 운동 예정"}[status] || ""));
       grid.append(cell);
     }
-    const detail = !calendarDay ? "채운 원 근력 · 테두리 러닝만 · 작은 점 예정" :
-      prettyDay(calendarDay) + " · " + ((byDay.get(calendarDay) || []).map(recordLabel).join(", ") ||
+    if (others) count.textContent += " · 다른 운동 " + others + "일";
+    const detail = !calendarDay ? "진한 원 근력 · 회색 원 다른 운동 · 테두리 러닝 · 점 예정" :
+      prettyDay(calendarDay) + " · " + ([...(byDay.get(calendarDay) || []).map(recordLabel), ...activitiesOn(calendarDay)].join(", ") ||
         (calendarDay >= today && plannedOn(calendarDay) ? "운동 예정" : "기록 없음"));
     section.replaceChildren(head, grid, node("p", detail, {className: "muted calendar-detail"}));
+    // Days up to today can be marked with another sport; it never counts as strength attendance.
+    if (calendarDay && calendarDay <= today) {
+      const day = calendarDay;
+      const mark = label => { if (setActivity(day, label)) draw(); };
+      if (state.activities?.[day]) actions(section, button(state.activities[day] + " 표시 지우기", () => mark(null), "quiet"));
+      else if (!activitiesOn(day).length) actions(section, ...["축구", "다른 운동"].map(label => button("+ " + label, () => mark(label))));
+    }
   }
   draw();
 }

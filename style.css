@@ -11,6 +11,7 @@
   --muted: #6e6e6e;
   --soft: #f0f0f0;
   --figure-base: #d2d2d2;
+  --other-day: #cfcfcf;
   --figure-assist: #8c8c8c;
   color: var(--ink);
   background: var(--page);
@@ -25,6 +26,7 @@
     --muted: #a3a3a3;
     --soft: #1d1d1d;
     --figure-base: #333333;
+    --other-day: #555555;
     --figure-assist: #8a8a8a;
   }
 }
@@ -173,6 +175,8 @@ dialog::backdrop { background: #000a; }
 .day::before { content: ""; position: absolute; z-index: -1; width: 36px; height: 36px; left: 50%; top: 50%; transform: translate(-50%, -50%); border-radius: 50%; border: 1.5px solid transparent; }
 .day[data-status="strength"] { color: var(--paper); font-weight: 750; }
 .day[data-status="strength"]::before { background: var(--ink); }
+.day[data-status="other"] { font-weight: 750; }
+.day[data-status="other"]::before { background: var(--other-day); }
 .day[data-status="run"]::before { border-color: var(--ink); }
 .day[data-status="planned"]::after { content: ""; position: absolute; left: 50%; bottom: 6px; width: 4px; height: 4px; margin-left: -2px; border-radius: 50%; background: var(--ink); }
 .day.now { font-weight: 800; text-decoration: underline; text-underline-offset: 3px; }
