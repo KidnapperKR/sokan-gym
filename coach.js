@@ -567,14 +567,15 @@ function stepRange(ex, rx, block, record, policy) {
   delete track.raised;
 
   const {top, large} = topReps(ex, kg, cfg);
-  if (regular.some(s => { const rir = s.done.rir ?? block.rir ?? recovery.rir; return Number.isInteger(rir) && rir < cfg.min_rir; })) {
+  if (!ex.rungs && regular.some(s => { const rir = s.done.rir ?? block.rir ?? recovery.rir; return Number.isInteger(rir) && rir < cfg.min_rir; })) {
     return finish(reached.map(r => ({kg: shown, reps: Math.min(top, r)})), "effort");
   }
   if (reached.every(r => r >= top)) {
     const same = track.top?.kg === kg;
     const count = same ? track.top.count + (track.top.day === day ? 0 : 1) : 1;
     // Bodyweight steps, oversized plates and a load that failed before need a second day.
-    if ((bodyweight || large || track.guard) && count < cfg.confirm_days) {
+    // A ladder with fixed rep goals moves on after one full day (user rule, 2026-12-29).
+    if (!ex.rungs && (bodyweight || large || track.guard) && count < cfg.confirm_days) {
       return finish(fill(shown, top), "confirm", {...track, top: {kg, count, day}});
     }
     if (ex.ladder && !ex.ladder_last) return finish(fill(shown, top), "next_move", {}, "up");
@@ -582,6 +583,11 @@ function stepRange(ex, rx, block, record, policy) {
     return finish(fill(round2(kg + step), low), "up_kg", {raised: {targets: fill(shown, top), misses: 0}});
   }
   delete track.top;
+  if (ex.rungs) {
+    const least = Math.min(...reached);
+    const met = reached.every((r, i) => r >= previous[i].reps);
+    return met ? finish(fill(shown, ex.rungs.find(value => value > least)), "rung_up", {}) : finish(previous, "rung_hold", {});
+  }
   const best = track.best?.kg === kg ? track.best.total : 0;
   const stall = total > best ? 0 : (track.stall || 0) + 1;
   if (stall >= cfg.stall_days) return easier(kg, reached, "plateau");
