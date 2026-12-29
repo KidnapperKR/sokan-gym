@@ -1,5 +1,5 @@
 const prefix = "sokan-gym:" + self.registration.scope + ":";
-const cacheName = prefix + "b41470d113b990d6b5136817923771d508f15c7789099fcb9e70fdb8f1350d55";
+const cacheName = prefix + "e3c1af7b8051c9f0cd5cb7d339eb58568a10fe90ac6ede4a0f8b3ccf7ad97a91";
 const paths = ["./", "./index.html", "./app.js", "./coach.js", "./style.css", "./program.js", "./body.js", "./manifest.webmanifest", "./icon.png"];
 const urls = new Set(paths.map(path => new URL(path, self.registration.scope).href));
 

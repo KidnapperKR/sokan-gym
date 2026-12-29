@@ -86,6 +86,28 @@ function judge(set, bodyweight = false) {
   return got !== null && got !== undefined && got >= want ? "done" : "failed";
 }
 
+// Machine lifts: the load picked for the first work set is that day's goal (user rule, 2026-12-29).
+// Lighter than planned keeps at least the planned reps; heavier needs a rung the first set really reached.
+function rungGoal(ex, sets, plan) {
+  const first = sets.find(s => !s.extra && s.role !== "warmup" && performed(s));
+  const kg = first?.done.kg;
+  if (!ex?.rungs || !Number.isFinite(plan.kg) || !Number.isFinite(kg) || kg === plan.kg || first.reason) return plan;
+  const reached = ex.rungs.findLast(value => value <= first.done.reps);
+  if (kg > plan.kg) return reached ? {kg, reps: reached} : plan;
+  return {kg, reps: Math.max(plan.reps, reached || ex.rungs[0])};
+}
+
+// Goal of one set after the day's load choice, and its verdict: meeting the plan or the day's goal is a success.
+function goalOf(ex, block, set) {
+  const plan = {kg: set.planned?.kg ?? null, reps: lowerReps(set.planned?.reps)};
+  return set.role === "warmup" || !ex?.rungs ? plan : rungGoal(ex, block.sets, plan);
+}
+
+function judgeIn(ex, block, set, bodyweight = false) {
+  const verdict = judge(set, bodyweight);
+  return verdict === "failed" && ex?.rungs ? judge({...set, planned: goalOf(ex, block, set)}) : verdict;
+}
+
 function legacyStep(ex, rx, block) {
   const bodyweight = Boolean(ex.bodyweight);
   block = {...block, sets: block.sets.filter(s => !s.extra && s.role !== "warmup")};
@@ -600,28 +622,32 @@ function stepRungs(ex, rx, block, record, policy) {
   if (regular.length < previous.length && record.coach_week) return hold("weekly");
   // A missing set or one stopped for time is not a failed attempt.
   const tired = recovery.fatigue === "high" || recovery.sleep === "poor" || block.sets.some(s => s.reason === "fatigue");
-  if (regular.length !== previous.length || regular.some(s => !s.done || s.reason && s.reason !== "fatigue")) return hold("partial");
+  const goal = rungGoal(ex, regular, current);
+  const chosen = goal !== current && !tired;
+  if (regular.length !== previous.length || regular.some(s => !s.done || s.reason && s.reason !== "fatigue")) {
+    return chosen && goal.kg < current.kg ? finish(goal, "actual") : hold("partial");
+  }
 
   const kg = Math.min(...regular.map(s => s.done.kg ?? 0));
   const reps = Math.min(...regular.map(s => s.done.reps));
   const base = rx.kg ?? kg;
   // Tiredness pauses the next increase but keeps a heavier load that was lifted.
   if (tired) return kg > base && reps >= low ? finish({kg, reps: ex.rungs.findLast(r => r <= reps)}, "recovery") : hold("recovery");
-  if (kg < base) {
-    const under = (track.under || 0) + 1;
-    if (under < cfg.fail_days) return hold("under", {...track, under});
-    return finish({kg, reps: ex.rungs.find(r => r > reps) || top}, "actual");
-  }
-  if (reps < low) {
+  // Another load was picked and not finished on every set: repeat that load and goal next time.
+  if (chosen && kg >= goal.kg && reps < goal.reps || chosen && kg < goal.kg && goal.kg < base) return finish(goal, "actual");
+  // A heavier start that was not kept, or a planned load that later sets dropped, leaves the plan as it is.
+  const tried = regular.filter(s => (s.done.kg ?? 0) >= base).map(s => s.done.reps);
+  if (!chosen && tried.length && Math.max(...tried) < low) {
     if (kg > base) return hold("mixed");
     const fails = (track.fails || 0) + 1;
     if (fails < cfg.fail_days) return hold("once", {fails});
-    const lighter = Math.max(ex.min_kg ?? ex.step_kg, round2(kg - ex.step_kg));
-    return finish(lighter < kg ? {kg: lighter, reps: top} : {kg, reps: low}, "lighter");
+    const lighter = Math.max(ex.min_kg ?? ex.step_kg, round2(base - ex.step_kg));
+    return finish(lighter < base ? {kg: lighter, reps: top} : {kg: base, reps: low}, "lighter");
   }
-  if (rx.kg !== null && kg === base && reps < rx.reps) return hold("rung_hold", {});
+  if (rx.kg !== null && !chosen && (kg !== base || reps < rx.reps)) return hold(kg > base ? "mixed" : "rung_hold", {});
+  if (chosen && kg < goal.kg) return hold("rung_hold", {});
   const next = nextRung(ex, kg, reps);
-  return finish(next, rx.kg === null ? "calibrated" : kg > base ? "heavier" : next.kg > base ? "up_kg" : "rung_up");
+  return finish(next, rx.kg === null ? "calibrated" : kg > base ? "heavier" : next.kg > kg ? "up_kg" : kg < base ? "actual" : "rung_up");
 }
 
 // `strategy_from` keeps earlier records on the rule that was in force when they were lifted.
@@ -842,7 +868,7 @@ function okrProgress(okr, records, day) {
   }));
 }
 
-return {WHY, RANGE, calibrate, pick, firstRx, legacyStep, step, replay, cap, lowerReps, loadOf, okrProgress, judge, performed, targetsOf};
+return {WHY, RANGE, calibrate, pick, firstRx, legacyStep, step, replay, cap, lowerReps, loadOf, okrProgress, judge, judgeIn, goalOf, performed, targetsOf};
 })();
 
 if (typeof module !== "undefined") {

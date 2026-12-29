@@ -4,7 +4,7 @@ const program = globalThis.GYM_PROGRAM;
 const storageKey = "sokan.gym.web.v1";
 const coachKey = "sokan.gym.coach.v1";
 const schema = "sokan.gym.v2";
-const appRev = "0.15.0";
+const appRev = "0.15.1";
 const restSeconds = program.rest_seconds || 90;
 const app = document.querySelector("#app");
 const sheet = document.querySelector("#sheet");
@@ -256,7 +256,7 @@ function performed(set) {
 function judgedState(block, set) {
   const bodyweight = Boolean(block.bodyweight || program.exercises[block.exercise]?.bodyweight ||
     Object.hasOwn(set.planned || {}, "added_kg") || Object.hasOwn(set.done || {}, "added_kg"));
-  return GymCoach.judge(set, bodyweight);
+  return GymCoach.judgeIn(program.exercises[block.exercise], block, set, bodyweight);
 }
 
 function strengthDone(record) {
@@ -437,6 +437,13 @@ function makeBlock(options, selected, day, sessionId) {
 }
 
 // A set's goal was fixed when the block was made; a load still missing then (no plan yet) is filled from the plan now.
+// Machine lifts: once the first set used another load, that load is the goal of the whole exercise today.
+function dayGoal(block, item, target) {
+  const plan = {kg: item.planned.kg, reps: lowerReps(item.planned.reps)};
+  const goal = GymCoach.goalOf(program.exercises[block.exercise], block, item);
+  return plan.kg === null || goal.kg === plan.kg ? target : {...target, ...goal, source: "session"};
+}
+
 function targetFor(block, j, record) {
   const item = block.sets[j];
   const planned = item.planned;
@@ -449,7 +456,7 @@ function targetFor(block, j, record) {
   if (range) target.range = range;
   // The v4 prescription already specifies the weight for each working set. Earlier actuals
   // remain available in the editor and log; only genuinely unknown weights use an earlier set.
-  if (block.fixed_targets && !itemCanReuseLoad(block, j)) return target;
+  if (block.fixed_targets && !itemCanReuseLoad(block, j)) return dayGoal(block, item, target);
   for (let k = j - 1; k >= 0; k--) {
     const kg = loadOf(block.sets[k].done, block.bodyweight);
     if (kg !== null && block.sets[k].role !== "warmup" && program.exercises[block.exercise]?.strategy === "double") {
@@ -658,7 +665,9 @@ function setResult(blockIndex, setIndex, result) {
     if (item.planned.kg === null && !block.bodyweight && result.target.source !== "session" && result.target.kg !== null) {
       item.planned = plannedFrom(result.target, block.bodyweight);
     }
-    item.state = judged = GymCoach.judge(item, block.bodyweight);
+    // The first set's load can change the goal of the others, so every recorded set is judged again.
+    for (const set of block.sets) if (set.done) set.state = judgedState(block, set);
+    judged = item.state;
     const seconds = restFor(block.exercise);
     draft.rest = {ends: Date.now() + seconds * 1000, seconds};
   })) return false;
@@ -884,8 +893,8 @@ function renderBlock(block, i) {
   block.sets.forEach((item, j) => {
     const status = judgedState(block, item);
     const target = status === "skipped" ? targetFor(block, j, record) :
-      {kg: block.bodyweight ? item.planned.added_kg ?? null : item.planned.kg, reps: lowerReps(item.planned.reps),
-        range: item.planned.range, source: item.planned.kg_source};
+      dayGoal(block, item, {kg: block.bodyweight ? item.planned.added_kg ?? null : item.planned.kg, reps: lowerReps(item.planned.reps),
+        range: item.planned.range, source: item.planned.kg_source});
     const row = node("div", null, {className: "set"});
     row.dataset.state = status;
     const goal = needsInput(block, target) ? target.reps + "회 · 무게 미정" : weightText(target.kg, block.bodyweight) + " × " + target.reps;
@@ -1178,7 +1187,7 @@ function finishSheet() {
       ...(block.discomfort ? {discomfort: block.discomfort} : {}),
       ...(block.note ? {note: block.note} : {}),
       sets: block.sets.map(set => ({
-        n: set.n, state: set.state, done: set.done,
+        n: set.n, state: set.done ? judgedState(block, set) : set.state, done: set.done,
         ...(set.extra ? {extra: true} : {}),
         ...(set.role ? {role: set.role} : {}),
         ...(set.reason ? {reason: set.reason} : {}),
