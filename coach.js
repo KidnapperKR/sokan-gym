@@ -30,6 +30,9 @@ const WHY = {
   calibrated: "첫 기록으로 시작 무게를 정함",
   in_range: "목표 범위 안 · 무게 유지하고 횟수를 더 채움",
   confirm: "최고 횟수 도달 · 한 번 더 확인하고 올림",
+  rung_up: "모든 세트 성공 → 다음 횟수로",
+  rung_hold: "목표 횟수를 다 못 채움 → 같은 무게·횟수로 다시",
+  rung_start: "머신 8→12→15회 방식으로 시작",
   once: "한 번 못 미침 → 내리지 않고 그대로 다시",
   after_raise: "올린 직후 못 미침 → 같은 무게로 한 번 더",
   undo_raise: "올린 뒤 두 번 못 미침 → 이전 무게로",
@@ -138,6 +141,7 @@ function legacyStep(ex, rx, block) {
 // takes back a weight that was lifted. Only pain goes back to an earlier dose.
 function step(ex, rx, block, record = {}, policy = null) {
   if (!policy) return legacyStep(ex, rx, block);
+  if (policy.version >= 4 && ex.strategy === "rungs") return stepRungs(ex, rx, block, record, policy);
   if (policy.version >= 4) return ex.strategy ? stepRange(ex, rx, block, record, policy) : stepV4(ex, rx, block, record, policy);
   const regular = block.sets.filter(s => !s.extra && s.role !== "warmup");
   const tried = regular.filter(s => s.done);
@@ -565,6 +569,78 @@ function stepRange(ex, rx, block, record, policy) {
     {...track, stall, best: {kg, total: Math.max(best, total)}});
 }
 
+// ---- "rungs": machine lifts climb fixed rep goals (8 → 12 → 15), then one plate heavier from the bottom ----
+// User rule, 2026-12-29. Every work set must reach the goal; effort and RIR are not consulted.
+function nextRung(ex, kg, reps) {
+  const goal = ex.rungs.find(value => value > reps);
+  return goal ? {kg, reps: goal} : {kg: round2(kg + ex.step_kg), reps: ex.rungs[0]};
+}
+
+function stepRungs(ex, rx, block, record, policy) {
+  const cfg = {...RANGE, ...(policy.range || {})};
+  const previous = targetsOf(rx);
+  const low = ex.rungs[0], top = ex.rungs.at(-1);
+  const regular = block.sets.filter(s => !s.extra && s.role !== "warmup");
+  const recovery = record.recovery || {};
+  const track = rx.track || {};
+
+  function finish({kg, reps}, why, next = {}) {
+    const targets = previous.map(() => ({kg, reps}));
+    return {...withTargets(rx, targets), why, track: next, misses: next.fails || 0, streak: 0, jump_streak: 0,
+      prev: rx.kg === null || sameTargets(targets, previous) ? null : dimensions(withTargets(rx, previous))};
+  }
+  const current = {kg: rx.kg, reps: rx.reps};
+  const hold = (why, next = track) => finish(current, why, next);
+
+  if (recovery.discomfort === "yes" || block.discomfort === "yes" || block.sets.some(s => s.reason === "discomfort")) return hold("pain");
+  if (block.sets.some(s => s.reason === "equipment")) return hold("equipment");
+  if (!regular.some(s => s.done)) return hold("partial");
+  if (regular.some(s => s.done?.reps > 0 && !Number.isFinite(s.done.kg))) return hold("mixed");
+  if (regular.some(s => s.reason === "form")) return hold("form");
+  if (regular.length < previous.length && record.coach_week) return hold("weekly");
+  // A missing set or one stopped for time is not a failed attempt.
+  const tired = recovery.fatigue === "high" || recovery.sleep === "poor" || block.sets.some(s => s.reason === "fatigue");
+  if (regular.length !== previous.length || regular.some(s => !s.done || s.reason && s.reason !== "fatigue")) return hold("partial");
+
+  const kg = Math.min(...regular.map(s => s.done.kg ?? 0));
+  const reps = Math.min(...regular.map(s => s.done.reps));
+  const base = rx.kg ?? kg;
+  // Tiredness pauses the next increase but keeps a heavier load that was lifted.
+  if (tired) return kg > base && reps >= low ? finish({kg, reps: ex.rungs.findLast(r => r <= reps)}, "recovery") : hold("recovery");
+  if (kg < base) {
+    const under = (track.under || 0) + 1;
+    if (under < cfg.fail_days) return hold("under", {...track, under});
+    return finish({kg, reps: ex.rungs.find(r => r > reps) || top}, "actual");
+  }
+  if (reps < low) {
+    if (kg > base) return hold("mixed");
+    const fails = (track.fails || 0) + 1;
+    if (fails < cfg.fail_days) return hold("once", {fails});
+    const lighter = Math.max(ex.min_kg ?? ex.step_kg, round2(kg - ex.step_kg));
+    return finish(lighter < kg ? {kg: lighter, reps: top} : {kg, reps: low}, "lighter");
+  }
+  if (rx.kg !== null && kg === base && reps < rx.reps) return hold("rung_hold", {});
+  const next = nextRung(ex, kg, reps);
+  return finish(next, rx.kg === null ? "calibrated" : kg > base ? "heavier" : next.kg > base ? "up_kg" : "rung_up");
+}
+
+// `strategy_from` keeps earlier records on the rule that was in force when they were lifted.
+function activeEx(ex, day) {
+  return ex.strategy === "rungs" && ex.strategy_from && (!day || day < ex.strategy_from) ? {...ex, strategy: undefined} : ex;
+}
+
+// Enter the rung plan once: one load for all sets, continuing from the lightest proven set.
+function enterRungs(ex, rx) {
+  if (ex.strategy !== "rungs" || rx.on_rungs) return rx;
+  const targets = targetsOf(rx);
+  const proven = (rx.successful || []).filter(value => value && value.kg !== null).sort(compareDose)[0];
+  const published = !rx.since && sameTargets(targets, targets.map(() => targets[0])) && ex.rungs.includes(targets[0].reps);
+  const goal = proven ? nextRung(ex, proven.kg, proven.reps) :
+    published ? targets[0] : {kg: rx.kg, reps: ex.rungs[0]};
+  const {successful, reserve_streak, set_misses, ...rest} = rx;
+  return {...withTargets(rest, targets.map(() => ({...goal}))), on_rungs: true, track: {}, misses: 0, why: !proven && published ? rx.why : "rung_start", prev: null};
+}
+
 // Move the ladder pointer when the current variant asked for it; other variants keep their own records.
 function climb(program, rx, id) {
   const {move, ...own} = rx[id];
@@ -604,6 +680,13 @@ function firstAll(program) {
 function dayGap(rx, day, policy, ex = null) {
   if (!policy || !rx.since || !day) return rx;
   const last = rx.last_day || rx.since.slice(0, 10);
+  if (ex?.strategy === "rungs" && policy.version >= 4) {
+    const cfg = {...RANGE, ...(policy.range || {})};
+    const away = (Date.parse(day) - Date.parse(last)) / 86400000;
+    if (away < cfg.long_gap_days || rx.kg === null) return rx;
+    const kg = Math.max(ex.min_kg ?? ex.step_kg, round2(rx.kg - ex.step_kg));
+    return {...withTargets(rx, targetsOf(rx).map(() => ({kg, reps: ex.rungs[0]}))), why: "gap", prev: null, misses: 0, track: {}};
+  }
   if (ex?.strategy && policy.version >= 4) return rangeGap(ex, rx, (Date.parse(day) - Date.parse(last)) / 86400000, policy);
   if (Date.parse(day) - Date.parse(last) < (policy.gap_days ?? 14) * 86400000) return rx;
   if (policy.version >= 4) {
@@ -669,7 +752,8 @@ function replay(program, records, seed, through) {
       // A second block of the same exercise in one session is extra volume, not a second exposure.
       if (seen.has(id)) continue;
       seen.add(id);
-      const previous = dayGap(rx[id] || firstRx(ex), record.date, policy, ex);
+      ex = activeEx(ex, record.date);
+      const previous = dayGap(enterRungs(ex, rx[id] || firstRx(ex)), record.date, policy, ex);
       const repeatedBlocks = policy ? record.blocks.filter(b => b !== block && b.exercise === id) : [];
       const repeated = repeatedBlocks.flatMap(b => b.sets || []).map(s => ({...s, extra: true}));
       const trained = block.sets.some(s => s.role !== "warmup" && s.done);
@@ -681,7 +765,10 @@ function replay(program, records, seed, through) {
     }
   }
   if (through) applyChanges(through);
-  for (const id in rx) rx[id] = dayGap(rx[id], through, policy, program.exercises[id]);
+  for (const id in rx) {
+    const ex = program.exercises[id] && activeEx(program.exercises[id], through);
+    rx[id] = dayGap(ex ? enterRungs(ex, rx[id]) : rx[id], through, policy, ex);
+  }
   return rx;
 }
 
