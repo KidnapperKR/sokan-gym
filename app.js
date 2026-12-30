@@ -4,7 +4,7 @@ const program = globalThis.GYM_PROGRAM;
 const storageKey = "sokan.gym.web.v1";
 const coachKey = "sokan.gym.coach.v1";
 const schema = "sokan.gym.v2";
-const appRev = "0.15.2";
+const appRev = "0.16.0";
 const restSeconds = program.rest_seconds || 90;
 const app = document.querySelector("#app");
 const sheet = document.querySelector("#sheet");
@@ -330,7 +330,7 @@ function routineLabel(id) {
 
 const {lowerReps, loadOf, firstRx, WHY: whyText} = GymCoach;
 const upWhy = new Set(["up_kg", "up_reps", "up_sets", "rep_bridge", "actual", "in_range", "next_move", "new_move", "rung_up"]);
-const downWhy = new Set(["lighter", "deload", "fewer_reps", "fewer_sets", "weekly", "backoff", "undo_raise", "plateau", "form_lower", "prev_move"]);
+const downWhy = new Set(["lighter", "deload", "fewer_reps", "fewer_sets", "weekly", "backoff", "undo_raise", "plateau", "form_lower", "prev_move", "rung_down"]);
 
 function programWeek(day) {
   if (!program.start || day < program.start) return 0;
